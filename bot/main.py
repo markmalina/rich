@@ -31,6 +31,7 @@ from .pilot_check import (
     verify_telegram,
 )
 from .providers import Model, ProviderError, RecipientUnavailable, ScriptSheets, Sheets, Telegram
+from .rx_acceptance import Acceptance, serve_operator
 from .sales import Sales
 from .voice_check import VoiceCheck
 
@@ -106,6 +107,7 @@ class Bot:
         self.demo_checkout = None
         self.voice_check = None
         self.operations = None
+        self.rx_acceptance = None
         self.ai_quota = None
         self.instructions = (ROOT / "tracking/telegram-prompt.md").read_text(encoding="utf-8")
         self.db = sqlite3.connect(directory / "bot.sqlite")
@@ -132,7 +134,7 @@ class Bot:
     def run(self):
         first_poll = True
         update_types = ["message"] + (UPDATE_TYPES if self.groups is not None else [])
-        if self.demo_checkout is not None:
+        if self.demo_checkout is not None or self.rx_acceptance is not None:
             update_types.append("callback_query")
         while True:
             try:
@@ -188,6 +190,8 @@ class Bot:
         update_id = update["update_id"]
         (saved_at,) = self.db.execute("SELECT received FROM receipts WHERE id = ?", (update_id,)).fetchone()
         received = dt.datetime.fromisoformat(saved_at)
+        if self.rx_acceptance is not None and self.rx_acceptance.process(update):
+            return
         if self.demo_checkout is not None and "callback_query" in update:
             if self.demo_checkout.callback(update["callback_query"], received):
                 return
@@ -712,7 +716,23 @@ def main():
                 bot.groups = grouped
             except ProviderError as error:
                 logging.warning("Групповые отчёты недоступны: %s", error)
-        bot.run()
+        operator = None
+        if os.environ.get("TRACKER_RX_ACCEPTANCE") == "1":
+            operator_token = os.environ.get("TRACKER_RX_OPERATOR_TOKEN", "")
+            if (not bot.owner or account["username"].casefold() != "erexobot"
+                    or not re.fullmatch(r"[A-Za-z0-9_-]{43}", operator_token)):
+                raise ProviderError("RX", "acceptance identity or operator authorization is invalid")
+            bot.rx_acceptance = Acceptance(data / "rx-acceptance.sqlite", bot.owner, telegram)
+            operator = serve_operator(
+                bot.rx_acceptance, account["id"], operator_token, int(os.environ.get("PORT", "8080")),
+                lambda: Telegram(requests.Session(), os.environ["TELEGRAM_BOT_TOKEN"]),
+            )
+        try:
+            bot.run()
+        finally:
+            if operator is not None:
+                operator.shutdown()
+                operator.server_close()
 
 
 if __name__ == "__main__":

@@ -19,20 +19,28 @@ class ProviderError(RuntimeError):
         self.status = status
 
 
+class TelegramFloodWait(ProviderError):
+    def __init__(self, retry_after):
+        super().__init__("Telegram", 429)
+        self.retry_after = retry_after
+
+
 class RecipientUnavailable(ProviderError):
     def __init__(self, chat_id):
         super().__init__("Telegram", 403)
         self.chat_id = chat_id
 
 
-def request(session, provider, method, url, *, inspect_forbidden=False, **kwargs):
+def request(session, provider, method, url, *, inspect_forbidden=False, inspect_rate_limit=False, **kwargs):
     import requests
 
     try:
         response = session.request(method, url, **kwargs)
     except requests.RequestException:
         raise ProviderError(provider, "connection") from None
-    if not response.ok and not (inspect_forbidden and response.status_code == 403):
+    if not response.ok and not (
+        inspect_forbidden and response.status_code == 403
+    ) and not (inspect_rate_limit and response.status_code == 429):
         raise ProviderError(provider, response.status_code)
     return response
 
@@ -48,7 +56,7 @@ class Telegram:
         chat = body.get("chat_id")
         delivery = method in {"sendMessage", "sendVoice", "sendDocument"} and type(chat) is int and chat > 0
         response = request(self.session, "Telegram", "POST", f"{self.base}/bot{self.token}/{method}",
-                           timeout=45, inspect_forbidden=delivery, **options)
+                           timeout=45, inspect_forbidden=delivery, inspect_rate_limit=True, **options)
         try:
             result = response.json()
         except ValueError:
@@ -57,6 +65,10 @@ class Telegram:
             raise ProviderError("Telegram", response.status_code)
         if not response.ok or not result.get("ok"):
             status = response.status_code if not response.ok else result.get("error_code", "request rejected")
+            if status == 429:
+                retry = result.get("parameters", {}).get("retry_after")
+                if type(retry) is int and retry > 0:
+                    raise TelegramFloodWait(retry)
             if (delivery and status == 403 and result.get("error_code") == 403 and
                     result.get("description") in ("Forbidden: bot was blocked by the user", "Forbidden: user is deactivated")):
                 raise RecipientUnavailable(chat)
