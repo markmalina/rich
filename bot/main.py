@@ -970,7 +970,7 @@ def main():
             bindings = bound_base_ids(raw_bindings, bot.owner, sheets.spreadsheet_id)
             bound_sheets = {user: ScriptSheets(session, sheets.url, sheets.token, file_id)
                             for user, file_id in bindings.items()}
-            bot.install_bound_sheets(bound_sheets, RichRules(session))
+            bot.install_bound_sheets(bound_sheets, RichRules(session, os.environ.get("TRACKER_BOUND_RULES_REF", "main")))
         if owner_probe := os.environ.get("TRACKER_OWNER_VOICE_PROBE"):
             bot.configure_owner_voice_probe(owner_probe)
         bot.free_start = pilot and os.environ.get("TRACKER_FREE_START") == "1"
