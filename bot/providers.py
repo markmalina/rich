@@ -182,16 +182,23 @@ class ScriptSheets:
 
 
 class Model:
-    def __init__(self, session, key, model, transcribe_model):
+    def __init__(self, session, key, model, transcribe_model, transcribe_language=None):
         self.session = session
         self.headers = {"Authorization": f"Bearer {key}"}
         self.model = model
         self.transcribe_model = transcribe_model
+        if transcribe_language is not None and not re.fullmatch(r"[a-z]{2}", transcribe_language):
+            raise ProviderError("OpenAI transcription", "invalid language code")
+        self.transcribe_language = transcribe_language
 
     def transcribe(self, name, data, mime):
+        form = {"model": self.transcribe_model}
+        if self.transcribe_language:
+            field = "languages[]" if self.transcribe_model == "gpt-transcribe" else "language"
+            form[field] = self.transcribe_language
         result = request(
             self.session, "OpenAI transcription", "POST", f"{OPENAI_URL}/audio/transcriptions",
-            headers=self.headers, data={"model": self.transcribe_model},
+            headers=self.headers, data=form,
             files={"file": (name, data, mime)}, timeout=100,
         )
         try:
