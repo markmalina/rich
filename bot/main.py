@@ -80,6 +80,13 @@ def bound_base_ids(raw, owner, owner_spreadsheet):
     return result
 
 
+def pilot_user_ids(raw):
+    users = json.loads(raw)
+    if not isinstance(users, list) or any(type(user) is not int or not 0 < user < 10**18 for user in users):
+        raise ValueError("expected a list of Telegram user IDs")
+    return frozenset(users)
+
+
 def retryable(error):
     return error.status in {"connection", 408, 429} or (
         type(error.status) is int and 500 <= error.status < 600
@@ -137,6 +144,7 @@ class Bot:
         self.ai_quota = None
         self.rules = None
         self.free_start = False
+        self.pilot_users = None
         self.google_accounts = {}
         self.bound_sheets = {}
         self.bound_rules = None
@@ -281,7 +289,7 @@ class Bot:
         for update_id, user, received, payload in self.inbox_writes.due(offset, now):
             self.inbox_writes.postpone(update_id, now + 120)
             try:
-                needs_pilot_setup = self.free_start and self.provisioner and user != self.owner
+                needs_pilot_setup = self.free_start and user != self.owner and self.pilot_allowed(user)
                 if not needs_pilot_setup and self.registered_sheet(user) is None:
                     continue
                 self.dispatch(update_id, json.loads(payload), dt.datetime.fromisoformat(received), recovering=True)
@@ -293,12 +301,15 @@ class Bot:
                     continue
             self.inbox_writes.finish(update_id)
 
+    def pilot_allowed(self, user):
+        return self.provisioner is not None and (self.pilot_users is None or user in self.pilot_users)
+
     def registered_sheet(self, user):
         if user == self.owner:
             return self.sheets
         if self.bound_profile(user):
             return self.bound_sheets.get(user)
-        if self.provisioner is None:
+        if not self.pilot_allowed(user):
             return None
         database = self.participant_directory(user) / "bot.sqlite"
         if not database.is_file():
@@ -437,7 +448,7 @@ class Bot:
             return
         if user == self.owner:
             self.handle(update_id, message, received)
-        elif self.provisioner is not None:
+        elif self.pilot_allowed(user):
             directory = self.participant_directory(user)
             directory.mkdir(parents=True, exist_ok=True)
             bot = Bot(self.telegram, None, self.model, directory, user,
@@ -963,6 +974,8 @@ def main():
         if owner_probe := os.environ.get("TRACKER_OWNER_VOICE_PROBE"):
             bot.configure_owner_voice_probe(owner_probe)
         bot.free_start = pilot and os.environ.get("TRACKER_FREE_START") == "1"
+        if pilot and "TRACKER_PILOT_USERS" in os.environ:
+            bot.pilot_users = pilot_user_ids(os.environ["TRACKER_PILOT_USERS"])
         if raw_accounts := os.environ.get("TRACKER_PILOT_GOOGLE_ACCOUNTS"):
             bot.google_accounts = verified_google_accounts(raw_accounts)
         if raw_groups := os.environ.get("TRACKER_QUIET_GROUPS"):
