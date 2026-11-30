@@ -21,7 +21,7 @@ from .group_telegram import UPDATE_TYPES, GroupTelegram
 from .inbox_write import InboxPending, InboxWrites
 from .ledger import (
     Clarification, INBOX_HEADERS, MONEY_ACTIONS, MOSCOW, PLAN_SCHEMA, TELEGRAM_EVENT, action_catalog,
-    ledger_rows, revised_quantity, sheets_timestamp, summarize_query,
+    ledger_rows, revised_quantity, sheets_timestamp, summarize_query, value_at,
 )
 from .manual import HELP as MANUAL_HELP, RECORD_COMMAND, parse_manual
 from .onboarding import FILE_ID, OAUTH_KEYS, PilotProvisioner, oauth_session, verified_google_accounts
@@ -48,6 +48,7 @@ EVENT_EXISTS = "С этим входящим уже связаны записи 
 MODEL_UNAVAILABLE = "Входящее сохранено. ИИ сейчас недоступен. Для ручной записи ответь на исходное сообщение командой /record."
 MODEL_LIMIT = "Входящее сохранено. Дневной лимит ИИ исчерпан. Для ручной записи ответь на исходное сообщение командой /record."
 INBOX_WAIT = "Сообщение ожидает сверки с Google. Бот продолжит с исходного сообщения."
+OWNER_VOICE_PROBE_CAPTION = "Tracker #3 · контроль голоса"
 ORIGINAL_REF = re.compile(r"tg-([0-9]+)-[0-9]+\.(ogg|jpg|png|webp)")
 GROUP_ORIGINAL_REF = re.compile(r"tgg-[0-9]+-[0-9]+\.ogg")
 OGG_MIMES = {"audio/ogg", "application/ogg"}
@@ -139,11 +140,17 @@ class Bot:
         self.google_accounts = {}
         self.bound_sheets = {}
         self.bound_rules = None
+        self.owner_voice_probe = None
         self.instructions = (ROOT / "tracking/telegram-prompt.md").read_text(encoding="utf-8")
         self.db = sqlite3.connect(directory / "bot.sqlite")
         self.db.execute("CREATE TABLE IF NOT EXISTS state (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
         self.db.execute("CREATE TABLE IF NOT EXISTS receipts (id INTEGER PRIMARY KEY, received TEXT NOT NULL)")
         self.db.execute("CREATE TABLE IF NOT EXISTS bound_bases (user INTEGER PRIMARY KEY, spreadsheet TEXT UNIQUE)")
+        self.db.execute("""
+            CREATE TABLE IF NOT EXISTS owner_voice_probes (
+                digest TEXT PRIMARY KEY, origin TEXT NOT NULL UNIQUE, spreadsheet TEXT NOT NULL
+            )
+        """)
         self.db.commit()
         self.event_writes = event_writes if event_writes is not None else EventWrites(self.db)
         self.inbox_writes = inbox_writes if inbox_writes is not None else InboxWrites(self.db)
@@ -223,12 +230,15 @@ class Bot:
         update_id = update["update_id"]
         (saved_at,) = self.db.execute("SELECT received FROM receipts WHERE id = ?", (update_id,)).fetchone()
         received = dt.datetime.fromisoformat(saved_at)
+        message = update.get("message", {})
+        if self.is_owner_voice_probe(message):
+            self.process_private(update_id, message, received)
+            return
         if self.rx_acceptance is not None and self.rx_acceptance.process(update):
             return
         if self.demo_checkout is not None and "callback_query" in update:
             if self.demo_checkout.callback(update["callback_query"], received):
                 return
-        message = update.get("message", {})
         if message.get("chat", {}).get("type") == "private":
             user = message.get("from", {}).get("id")
             if (self.quiet_groups is not None and type(user) is int and user > 0
@@ -324,6 +334,55 @@ class Bot:
         self.bound_sheets = sheets
         self.bound_rules = rules
 
+    def configure_owner_voice_probe(self, raw):
+        probe = json.loads(raw)
+        if not isinstance(probe, dict) or set(probe) != {"profile", "sha256"}:
+            raise ValueError("invalid owner voice probe settings")
+        profile, digest = probe["profile"], probe["sha256"]
+        if (type(profile) is not int or profile not in self.bound_sheets or
+                not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest)):
+            raise ValueError("owner voice probe requires an existing private bound base and a SHA-256")
+        self.owner_voice_probe = self.bound_sheets[profile], digest
+
+    def is_owner_voice_probe(self, message):
+        chat = message.get("chat", {})
+        return (chat.get("type") == "private" and chat.get("id") == self.owner
+                and message.get("from", {}).get("id") == self.owner
+                and message.get("caption") == OWNER_VOICE_PROBE_CAPTION)
+
+    def handle_owner_voice_probe(self, update_id, message, received):
+        media, mime, suffix = attachment(message)
+        if self.owner_voice_probe is None or "voice" not in message or mime != "audio/ogg":
+            self.telegram.message(self.owner, "Контрольный маршрут недоступен для этого вложения.")
+            return
+        sheet, digest = self.owner_voice_probe
+        origin = f"tg-{self.owner}-{message['message_id']}"
+        route = self.db.execute("SELECT origin, spreadsheet FROM owner_voice_probes WHERE digest=?", (digest,)).fetchone()
+        if route is not None and route != (origin, sheet.spreadsheet_id):
+            self.telegram.message(self.owner, "Этот контрольный файл уже получен. Используй подтверждение первого сообщения.")
+            return
+        directory = self.directory / "owner-voice-probe"
+        directory.mkdir(exist_ok=True)
+        try:
+            verify_ledger_schema(sheet)
+            self.save_receipt_file(origin, suffix, media, directory=directory, expected_digest=digest)
+        except ProviderError as error:
+            if error.status in {"digest mismatch", "invalid ogg", "size", 400, 404} and error.provider == "Telegram media":
+                self.telegram.message(self.owner, "Байты контрольного голосового не подтверждены.")
+                return
+            raise InboxPending() from None
+        with self.db:
+            self.db.execute("INSERT OR IGNORE INTO owner_voice_probes VALUES (?,?,?)",
+                            (digest, origin, sheet.spreadsheet_id))
+        participant = Bot(self.telegram, sheet, self.model, directory, self.owner,
+                          event_writes=self.event_writes, inbox_writes=self.inbox_writes)
+        participant.rules = self.bound_rules
+        participant.ai_quota = self.ai_quota
+        try:
+            participant.handle(update_id, {key: value for key, value in message.items() if key != "caption"}, received)
+        finally:
+            participant.db.close()
+
     def handle_bound(self, update_id, message, received, user):
         sheet = self.bound_sheets.get(user)
         text = (message.get("text") or "").strip()
@@ -359,6 +418,9 @@ class Bot:
     def dispatch(self, update_id, message, received, *, recovering=False):
         user = message.get("from", {}).get("id")
         if type(user) is not int or user <= 0 or message["chat"].get("id") != user:
+            return
+        if self.is_owner_voice_probe(message):
+            self.handle_owner_voice_probe(update_id, message, received)
             return
         if self.bound_profile(user):
             self.handle_bound(update_id, message, received, user)
@@ -478,13 +540,15 @@ class Bot:
         row = [origin, sheets_timestamp(received), source, text, file_ref, "", "", ""]
         return self.inbox_writes.capture(self.sheets, row)
 
-    def save_receipt_file(self, origin, suffix, media, *, directory=None):
+    def save_receipt_file(self, origin, suffix, media, *, directory=None, expected_digest=None):
         directory = self.directory if directory is None else directory
         final = directory / f"{origin}{suffix}"
         if not final.exists():
             payload = self.telegram.media(media["file_id"], media.get("file_size"))
             if suffix == ".ogg" and generic_ogg_file(media) and not ogg_audio_header(payload):
                 raise ProviderError("Telegram media", "invalid ogg")
+            if expected_digest and sha256(payload).hexdigest() != expected_digest:
+                raise ProviderError("Telegram media", "digest mismatch")
             fd, name = tempfile.mkstemp(dir=directory, prefix=".attachment-")
             temp = Path(name)
             try:
@@ -495,6 +559,8 @@ class Bot:
                 temp.replace(final)
             finally:
                 temp.unlink(missing_ok=True)
+        elif expected_digest and sha256(final.read_bytes()).hexdigest() != expected_digest:
+            raise ProviderError("Telegram media", "digest mismatch")
         return final
 
     def originals(self, message, text):
@@ -523,6 +589,11 @@ class Bot:
         valid = ORIGINAL_REF.fullmatch(ref)
         if (valid and valid[1] == str(chat)) or GROUP_ORIGINAL_REF.fullmatch(ref):
             file = self.directory / ref
+            if not file.is_file() and chat == self.owner and ref.endswith(".ogg"):
+                known_probe = self.db.execute("SELECT 1 FROM owner_voice_probes WHERE origin=?",
+                                              (file.stem,)).fetchone()
+                if known_probe is not None:
+                    file = self.directory / "owner-voice-probe" / ref
             if file.is_file():
                 with file.open("rb") as stream:
                     self.telegram.api("sendDocument", {"chat_id": chat}, files={"document": (file.name, stream)})
@@ -784,7 +855,13 @@ class Bot:
         for batch in self.event_writes.due(offset, now):
             self.event_writes.postpone(batch, now + 120)
             try:
-                sheets = self.registered_sheet(batch.user)
+                probe = self.db.execute("SELECT spreadsheet FROM owner_voice_probes WHERE origin=?",
+                                        (batch.origin,)).fetchone() if batch.user == self.owner else None
+                if probe is not None:
+                    sheets = next((sheet for sheet in self.bound_sheets.values()
+                                   if sheet.spreadsheet_id == probe[0]), None)
+                else:
+                    sheets = self.registered_sheet(batch.user)
             except ProviderError as error:
                 logging.warning("Проверка доступа к БАЗЕ: %s", error)
                 continue
@@ -883,6 +960,8 @@ def main():
             bound_sheets = {user: ScriptSheets(session, sheets.url, sheets.token, file_id)
                             for user, file_id in bindings.items()}
             bot.install_bound_sheets(bound_sheets, RichRules(session))
+        if owner_probe := os.environ.get("TRACKER_OWNER_VOICE_PROBE"):
+            bot.configure_owner_voice_probe(owner_probe)
         bot.free_start = pilot and os.environ.get("TRACKER_FREE_START") == "1"
         if raw_accounts := os.environ.get("TRACKER_PILOT_GOOGLE_ACCOUNTS"):
             bot.google_accounts = verified_google_accounts(raw_accounts)
