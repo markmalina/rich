@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 
 import datetime as dt
+from hashlib import sha256
 import json
 import logging
 import os
@@ -64,6 +65,20 @@ def verify_ledger_schema(sheets):
         raise ProviderError("Google Sheets", "unsupported ledger schema")
 
 
+def bound_base_ids(raw, owner, owner_spreadsheet):
+    profiles = json.loads(raw)
+    if not isinstance(profiles, dict) or len(profiles) > 8:
+        raise ValueError("expected Telegram to spreadsheet mapping")
+    result = {}
+    for user, file_id in profiles.items():
+        if (not re.fullmatch(r"[1-9][0-9]{0,17}", user) or int(user) == owner
+                or not isinstance(file_id, str) or not FILE_ID.fullmatch(file_id)
+                or file_id == owner_spreadsheet or file_id in result.values()):
+            raise ValueError("invalid or overlapping spreadsheet binding")
+        result[int(user)] = file_id
+    return result
+
+
 def retryable(error):
     return error.status in {"connection", 408, 429} or (
         type(error.status) is int and 500 <= error.status < 600
@@ -122,10 +137,13 @@ class Bot:
         self.rules = None
         self.free_start = False
         self.google_accounts = {}
+        self.bound_sheets = {}
+        self.bound_rules = None
         self.instructions = (ROOT / "tracking/telegram-prompt.md").read_text(encoding="utf-8")
         self.db = sqlite3.connect(directory / "bot.sqlite")
         self.db.execute("CREATE TABLE IF NOT EXISTS state (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
         self.db.execute("CREATE TABLE IF NOT EXISTS receipts (id INTEGER PRIMARY KEY, received TEXT NOT NULL)")
+        self.db.execute("CREATE TABLE IF NOT EXISTS bound_bases (user INTEGER PRIMARY KEY, spreadsheet TEXT UNIQUE)")
         self.db.commit()
         self.event_writes = event_writes if event_writes is not None else EventWrites(self.db)
         self.inbox_writes = inbox_writes if inbox_writes is not None else InboxWrites(self.db)
@@ -268,6 +286,8 @@ class Bot:
     def registered_sheet(self, user):
         if user == self.owner:
             return self.sheets
+        if self.bound_profile(user):
+            return self.bound_sheets.get(user)
         if self.provisioner is None:
             return None
         database = self.participant_directory(user) / "bot.sqlite"
@@ -288,9 +308,60 @@ class Bot:
     def participant_directory(self, user):
         return self.directory if user == self.owner else self.directory / "participants" / str(user)
 
+    def bound_profile(self, user):
+        return self.db.execute("SELECT 1 FROM bound_bases WHERE user=?", (user,)).fetchone() is not None
+
+    def install_bound_sheets(self, sheets, rules):
+        with self.db:
+            for user, sheet in sheets.items():
+                current = self.db.execute("SELECT spreadsheet FROM bound_bases WHERE user=?", (user,)).fetchone()
+                if current and current[0] != sheet.spreadsheet_id:
+                    raise ProviderError("RX", "bound spreadsheet changed")
+                if not current and (self.participant_directory(user) / "bot.sqlite").exists():
+                    raise ProviderError("RX", "profile already has a journal")
+                self.db.execute("INSERT INTO bound_bases VALUES (?,?) ON CONFLICT(user) DO NOTHING",
+                                (user, sheet.spreadsheet_id))
+        self.bound_sheets = sheets
+        self.bound_rules = rules
+
+    def handle_bound(self, update_id, message, received, user):
+        sheet = self.bound_sheets.get(user)
+        text = (message.get("text") or "").strip()
+        if sheet is None:
+            if text == "/status":
+                self.telegram.message(user, "Привязка контрольной «БАЗЫ» отключена.")
+            return
+        try:
+            verify_ledger_schema(sheet)
+            if text == "/status":
+                revision, _, _ = self.bound_rules.read(sheet)
+        except ProviderError:
+            if text in {"/status", "/start"}:
+                self.telegram.message(user, "Контрольную «БАЗУ» пока не удалось подтвердить.")
+                return
+            raise InboxPending() from None
+        if text == "/status":
+            fingerprint = sha256(sheet.spreadsheet_id.encode()).hexdigest()[:12]
+            self.telegram.message(user, f"Контрольная «БАЗА» подключена. Код файла {fingerprint}, "
+                                  f"правила {revision[:12]}.")
+            return
+        directory = self.participant_directory(user)
+        directory.mkdir(parents=True, exist_ok=True)
+        participant = Bot(self.telegram, sheet, self.model, directory, user,
+                          event_writes=self.event_writes, inbox_writes=self.inbox_writes)
+        participant.ai_quota = self.ai_quota
+        participant.rules = self.bound_rules
+        try:
+            participant.handle(update_id, message, received)
+        finally:
+            participant.db.close()
+
     def dispatch(self, update_id, message, received, *, recovering=False):
         user = message.get("from", {}).get("id")
         if type(user) is not int or user <= 0 or message["chat"].get("id") != user:
+            return
+        if self.bound_profile(user):
+            self.handle_bound(update_id, message, received, user)
             return
         if self.voice_check is not None and self.voice_check.handle(user, message):
             return
@@ -804,6 +875,13 @@ def main():
         bot = Bot(telegram, sheets, model, data, int(owner) if owner else None, provisioner)
         if "TRACKER_RICH_RULES_REF" in os.environ:
             bot.rules = RichRules(session, os.environ["TRACKER_RICH_RULES_REF"])
+        if raw_bindings := os.environ.get("TRACKER_BOUND_BASES"):
+            if not isinstance(sheets, ScriptSheets) or model is None:
+                raise ProviderError("RX", "bound bases require the Sheets bridge and a model")
+            bindings = bound_base_ids(raw_bindings, bot.owner, sheets.spreadsheet_id)
+            bound_sheets = {user: ScriptSheets(session, sheets.url, sheets.token, file_id)
+                            for user, file_id in bindings.items()}
+            bot.install_bound_sheets(bound_sheets, RichRules(session))
         bot.free_start = pilot and os.environ.get("TRACKER_FREE_START") == "1"
         if raw_accounts := os.environ.get("TRACKER_PILOT_GOOGLE_ACCOUNTS"):
             bot.google_accounts = verified_google_accounts(raw_accounts)

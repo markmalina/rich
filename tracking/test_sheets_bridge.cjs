@@ -11,7 +11,7 @@ const source = fs.readFileSync(path.join(__dirname, 'sheets-bridge.gs'), 'utf8')
 const token = 'a'.repeat(64);
 const id = 'test-sheet';
 
-function fixture() {
+function fixture(bound) {
   const calls = [];
   const values = {
     get(...args) {
@@ -26,7 +26,7 @@ function fixture() {
       calls.push(['update', ...args]);
     },
   };
-  const properties = {RX_BRIDGE_TOKEN: token, RX_SPREADSHEET_ID: id};
+  const properties = {RX_BRIDGE_TOKEN: token, RX_SPREADSHEET_ID: id, RX_BOUND_SPREADSHEET_IDS: bound};
   const context = vm.createContext({
     Sheets: {Spreadsheets: {Values: values}},
     PropertiesService: {getScriptProperties: () => ({getProperty: name => properties[name]})},
@@ -50,6 +50,16 @@ test('permits scoped reads and rejects an invalid key, different file, and other
   assert.deepEqual(post({token: 'b'.repeat(64)}), {error: 'denied'});
   assert.deepEqual(post({spreadsheet_id: 'other-sheet'}), {error: 'denied'});
   assert.deepEqual(post({range: "'Входящие'!A1:Z500"}), {error: 'unsupported operation'});
+  assert.equal(calls.length, 1);
+});
+
+test('serves the exact additional spreadsheet only with the existing bridge token', () => {
+  const {post, calls} = fixture('["private-control"]');
+  assert.deepEqual(post({spreadsheet_id: 'private-control'}), {values: [['verified']]});
+  assert.equal(calls[0][1], 'private-control');
+  assert.deepEqual(post({spreadsheet_id: 'private-control-other'}), {error: 'denied'});
+  assert.deepEqual(post({spreadsheet_id: 'private-control', token: 'b'.repeat(64)}), {error: 'denied'});
+  assert.deepEqual(post({spreadsheet_id: 'private-control', range: "'Faces'!A1:Z500"}), {error: 'unsupported operation'});
   assert.equal(calls.length, 1);
 });
 

@@ -16,11 +16,22 @@ function doPost(event) {
     const token = properties.getProperty('RX_BRIDGE_TOKEN');
     const spreadsheet = properties.getProperty('RX_SPREADSHEET_ID');
     if (!body || !rxAuthorized_(body.token, token) || !spreadsheet ||
-        body.spreadsheet_id !== spreadsheet) return rxJson_({error: 'denied'});
-    return rxJson_(rxValues_(body, spreadsheet));
+        !rxBoundSheet_(body.spreadsheet_id, spreadsheet, properties)) return rxJson_({error: 'denied'});
+    return rxJson_(rxValues_(body, body.spreadsheet_id));
   } catch (error) {
     return rxJson_({error: 'request failed'});
   }
+}
+
+function rxBoundSheet_(candidate, spreadsheet, properties) {
+  if (candidate === spreadsheet) return true;
+  if (typeof candidate !== 'string' || !/^[A-Za-z0-9_-]{1,200}$/.test(candidate)) return false;
+  const raw = properties.getProperty('RX_BOUND_SPREADSHEET_IDS');
+  if (!raw) return false;
+  const allowed = JSON.parse(raw);
+  return Array.isArray(allowed) && allowed.length <= 8 &&
+    allowed.every(id => typeof id === 'string' && /^[A-Za-z0-9_-]{1,200}$/.test(id)) &&
+    allowed.includes(candidate);
 }
 
 function rxAuthorized_(candidate, token) {

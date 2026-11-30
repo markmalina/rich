@@ -8,7 +8,7 @@ from unittest.mock import Mock
 
 from .event_write import EVENTS, INBOX
 from .ledger import INBOX_HEADERS
-from .main import Bot
+from .main import Bot, bound_base_ids
 from .providers import ProviderError
 from .rich_rules import LOCAL_RULES, REVISION_HEADER, RULE_TAB, RichRules
 from .test_tracker import FakeGoogle, NOW, event
@@ -150,3 +150,43 @@ class FreeStartTest(unittest.TestCase):
         self.assertEqual(states.count(None), 1)
         self.assertTrue(states[-1]["ready"])
         self.assertIn("Что будем отмечать?", telegram.message.call_args.args[1])
+
+
+class BoundBaseTest(unittest.TestCase):
+    def test_binding_prevents_owner_or_file_reuse(self):
+        for raw in ('{"7":"copy"}', '{"8":"original"}', '{"8":"copy","9":"copy"}'):
+            with self.subTest(raw=raw), self.assertRaises(ValueError):
+                bound_base_ids(raw, 7, "original")
+        self.assertEqual(bound_base_ids('{"8":"copy"}', 7, "original"), {8: "copy"})
+
+    def test_status_routes_private_input_and_removed_binding_never_falls_through(self):
+        original, copy, telegram, model, rules = RuleSheet(), RuleSheet(), Mock(), Mock(), Mock()
+        copy.spreadsheet_id = "copy"
+        rules.read.return_value = ("a" * 40, "Общие правила", [])
+        model.plan.return_value = {
+            "decision": "record", "continues": False, "message": "",
+            "events": [event("fact", action="Завтрак", quantity=80, unit="г")],
+        }
+        message = {"chat": {"id": 8}, "from": {"id": 8}, "message_id": 5,
+                   "text": "/status", "date": int(NOW.timestamp())}
+        with TemporaryDirectory() as root:
+            bot = Bot(telegram, original, model, Path(root), 7)
+            bot.install_bound_sheets({8: copy}, rules)
+            bot.process_private(5, message, NOW)
+            self.assertIn("Контрольная «БАЗА» подключена. Код файла", telegram.message.call_args.args[1])
+            bot.process_private(6, dict(message, message_id=6, text="Съел 80 г гранолы"), NOW)
+            self.assertEqual(len(copy.events), 1)
+            self.assertFalse(original.inbox)
+            self.assertFalse(original.events)
+            bot.db.close()
+
+            provisioner = Mock()
+            bot = Bot(telegram, original, model, Path(root), 7, provisioner)
+            try:
+                self.assertIsNone(bot.registered_sheet(8))
+                bot.process_private(7, dict(message, message_id=7, text="Съел 50 г гранолы"), NOW)
+                provisioner.provision.assert_not_called()
+                self.assertFalse(original.events)
+                self.assertEqual(len(copy.events), 1)
+            finally:
+                bot.db.close()
