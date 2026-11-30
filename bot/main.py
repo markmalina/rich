@@ -23,7 +23,7 @@ from .ledger import (
     ledger_rows, revised_quantity, sheets_timestamp, summarize_query,
 )
 from .manual import HELP as MANUAL_HELP, RECORD_COMMAND, parse_manual
-from .onboarding import OAUTH_KEYS, PilotProvisioner, oauth_session
+from .onboarding import FILE_ID, OAUTH_KEYS, PilotProvisioner, oauth_session, verified_google_accounts
 from .operations import Operations
 from .pilot import Pilot
 from .pilot_check import (
@@ -31,6 +31,7 @@ from .pilot_check import (
     verify_telegram,
 )
 from .providers import Model, ProviderError, RecipientUnavailable, ScriptSheets, Sheets, Telegram
+from .quiet_groups import QuietGroups, configured_tracking_groups
 from .rich_rules import LOCAL_RULES, RichRules
 from .rx_acceptance import Acceptance, serve_operator
 from .sales import Sales
@@ -47,6 +48,7 @@ MODEL_UNAVAILABLE = "Входящее сохранено. ИИ сейчас не
 MODEL_LIMIT = "Входящее сохранено. Дневной лимит ИИ исчерпан. Для ручной записи ответь на исходное сообщение командой /record."
 INBOX_WAIT = "Сообщение ожидает сверки с Google. Бот продолжит с исходного сообщения."
 ORIGINAL_REF = re.compile(r"tg-([0-9]+)-[0-9]+\.(ogg|jpg|png|webp)")
+GROUP_ORIGINAL_REF = re.compile(r"tgg-[0-9]+-[0-9]+\.ogg")
 OGG_MIMES = {"audio/ogg", "application/ogg"}
 OGG_SUFFIXES = {".ogg", ".oga", ".opus"}
 AMOUNT_INSTRUCTION = re.compile(r"^(?:/amount(?:\s|$)|(?:исправь|поправь|исправление)\b)", re.IGNORECASE)
@@ -109,6 +111,7 @@ class Bot:
         self.owner = owner
         self.provisioner = provisioner
         self.groups = None
+        self.quiet_groups = None
         self.coaching = None
         self.pilot_orders = None
         self.demo_checkout = None
@@ -118,6 +121,7 @@ class Bot:
         self.ai_quota = None
         self.rules = None
         self.free_start = False
+        self.google_accounts = {}
         self.instructions = (ROOT / "tracking/telegram-prompt.md").read_text(encoding="utf-8")
         self.db = sqlite3.connect(directory / "bot.sqlite")
         self.db.execute("CREATE TABLE IF NOT EXISTS state (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
@@ -159,6 +163,8 @@ class Bot:
                 offset = self.get("offset", 0)
                 self.reconcile_inbox(offset)
                 self.reconcile_events(offset)
+                if self.quiet_groups is not None:
+                    self.quiet_groups.process(offset)
                 if self.operations is not None:
                     try:
                         self.operations.check_alerts(dt.datetime.now(MOSCOW))
@@ -206,9 +212,17 @@ class Bot:
                 return
         message = update.get("message", {})
         if message.get("chat", {}).get("type") == "private":
+            user = message.get("from", {}).get("id")
+            if (self.quiet_groups is not None and type(user) is int and user > 0
+                    and message["chat"].get("id") == user
+                    and self.quiet_groups.private_command(update_id, user, message.get("text") or "")):
+                return
             if self.groups is None or not self.groups.private_history(message):
                 self.process_private(update_id, message, received)
-        elif self.groups is not None:
+            return
+        if self.quiet_groups is not None:
+            self.quiet_groups.receive(update_id, message, received)
+        if self.groups is not None:
             try:
                 self.groups.handle(update)
             except ProviderError as error:
@@ -238,9 +252,10 @@ class Bot:
         now = int(time.time())
         for update_id, user, received, payload in self.inbox_writes.due(offset, now):
             self.inbox_writes.postpone(update_id, now + 120)
-            if self.registered_sheet(user) is None and not (self.free_start and self.provisioner and user != self.owner):
-                continue
             try:
+                needs_pilot_setup = self.free_start and self.provisioner and user != self.owner
+                if not needs_pilot_setup and self.registered_sheet(user) is None:
+                    continue
                 self.dispatch(update_id, json.loads(payload), dt.datetime.fromisoformat(received), recovering=True)
             except InboxPending:
                 continue
@@ -255,7 +270,7 @@ class Bot:
             return self.sheets
         if self.provisioner is None:
             return None
-        database = self.directory / "participants" / str(user) / "bot.sqlite"
+        database = self.participant_directory(user) / "bot.sqlite"
         if not database.is_file():
             return None
         connection = sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True)
@@ -265,8 +280,13 @@ class Bot:
             connection.close()
         state = json.loads(saved[0]) if saved else None
         if state and state.get("ready"):
+            if state.get("external"):
+                return self.external_sheet(user, state)
             return Sheets(state["base"], session=self.provisioner.session)
         return None
+
+    def participant_directory(self, user):
+        return self.directory if user == self.owner else self.directory / "participants" / str(user)
 
     def dispatch(self, update_id, message, received, *, recovering=False):
         user = message.get("from", {}).get("id")
@@ -285,7 +305,7 @@ class Bot:
         if user == self.owner:
             self.handle(update_id, message, received)
         elif self.provisioner is not None:
-            directory = self.directory / "participants" / str(user)
+            directory = self.participant_directory(user)
             directory.mkdir(parents=True, exist_ok=True)
             bot = Bot(self.telegram, None, self.model, directory, user,
                       event_writes=self.event_writes, inbox_writes=self.inbox_writes)
@@ -295,6 +315,8 @@ class Bot:
                 files = bot.get("files")
                 existing = bool(files and files.get("ready"))
                 start = (message.get("text") or "").partition(" ")[0] == "/start"
+                if self.free_start and self.base_command(bot, message.get("text") or "", files):
+                    return
                 if self.free_start and not existing:
                     if start and not bot.get("free_start"):
                         bot.put("free_start", True)
@@ -304,10 +326,16 @@ class Bot:
                                              "и расшифровывает голосовые для учёта.")
                         return
                 try:
-                    bot.sheets = self.provisioner.provision(files, lambda state: bot.put("files", state))
+                    if existing and files.get("external"):
+                        bot.sheets = self.external_sheet(user, files)
+                    else:
+                        bot.sheets = self.provisioner.provision(files, lambda state: bot.put("files", state))
                     if self.free_start and start:
                         verify_ledger_schema(bot.sheets)
                 except ProviderError as error:
+                    if existing and files.get("external") and not retryable(error):
+                        self.telegram.message(user, "Доступ к привязанной «БАЗЕ» не подтверждён.")
+                        return
                     if self.free_start:
                         logging.warning("Бесплатное подключение RX: %s", error)
                         raise InboxPending() from None
@@ -318,7 +346,8 @@ class Bot:
                     return
                 if self.free_start and start:
                     ready = "Твоя «БАЗА» подключена." if existing else "Я создал для тебя частную «БАЗУ»."
-                    bot.telegram.message(user, ready + " Что будем отмечать?")
+                    link = " Доступ своего ИИ — /base." if user in self.google_accounts else ""
+                    bot.telegram.message(user, ready + " Что будем отмечать?" + link)
                     return
                 bot.handle(update_id, message, received)
             finally:
@@ -331,17 +360,61 @@ class Bot:
                 reply += " Проверить передачу учебного голосового можно через /voice_check."
             self.telegram.message(user, reply)
 
+    def external_sheet(self, user, files):
+        email = self.google_accounts.get(user)
+        if email is None:
+            raise ProviderError("RX pilot", "Google identity no longer verified")
+        return self.provisioner.external_base(files["base"], email)
+
+    def base_command(self, participant, text, files):
+        command, _, argument = text.strip().partition(" ")
+        if command not in {"/base", "/bind_base"}:
+            return False
+        user = participant.owner
+        email = self.google_accounts.get(user)
+        ready = files and files.get("ready")
+        if email is None:
+            response = "Для подключения своего ИИ нужен подтверждённый Google-аккаунт."
+        elif command == "/bind_base" and files:
+            response = "В этом профиле уже начато подключение «БАЗЫ». Текущий файл доступен через /base."
+        elif command == "/bind_base" and not FILE_ID.fullmatch(argument):
+            response = "Укажи ID своей совместимой таблицы после /bind_base."
+        elif command == "/base" and not ready:
+            response = "Сначала подключи личную «БАЗУ» через /start или /bind_base."
+        else:
+            try:
+                if command == "/bind_base":
+                    sheet = self.provisioner.external_base(argument, email)
+                    verify_ledger_schema(sheet)
+                    if self.rules is not None:
+                        self.rules.read(sheet)
+                    files = {"ready": True, "base": sheet.spreadsheet_id, "external": True}
+                    participant.put("files", files)
+                elif files.get("external"):
+                    self.external_sheet(user, files)
+                else:
+                    self.provisioner.share_managed_base(files, email)
+            except ProviderError as error:
+                if retryable(error):
+                    raise InboxPending() from None
+                response = "Не удалось подтвердить право Google или совместимость выбранной «БАЗЫ»."
+            else:
+                response = f"Твоя «БАЗА» для RX и своего ИИ: https://docs.google.com/spreadsheets/d/{files['base']}/edit"
+        self.telegram.message(user, response)
+        return True
+
     def capture(self, origin, received, source, text, file_ref):
         row = [origin, sheets_timestamp(received), source, text, file_ref, "", "", ""]
         return self.inbox_writes.capture(self.sheets, row)
 
-    def save_receipt_file(self, origin, suffix, media):
-        final = self.directory / f"{origin}{suffix}"
+    def save_receipt_file(self, origin, suffix, media, *, directory=None):
+        directory = self.directory if directory is None else directory
+        final = directory / f"{origin}{suffix}"
         if not final.exists():
             payload = self.telegram.media(media["file_id"], media.get("file_size"))
             if suffix == ".ogg" and generic_ogg_file(media) and not ogg_audio_header(payload):
                 raise ProviderError("Telegram media", "invalid ogg")
-            fd, name = tempfile.mkstemp(dir=self.directory, prefix=".attachment-")
+            fd, name = tempfile.mkstemp(dir=directory, prefix=".attachment-")
             temp = Path(name)
             try:
                 with os.fdopen(fd, "wb") as stream:
@@ -359,6 +432,10 @@ class Bot:
             names = [file.name for file in self.directory.glob(f"tg-{chat}-*")
                      if ORIGINAL_REF.fullmatch(file.name) and file.is_file()]
             names.sort(key=lambda name: int(name.split("-")[2].partition(".")[0]), reverse=True)
+            group_names = sorted((file for file in self.directory.glob("tgg-*.ogg")
+                                  if GROUP_ORIGINAL_REF.fullmatch(file.name) and file.is_file()),
+                                 key=lambda file: file.stat().st_mtime, reverse=True)
+            names = [file.name for file in group_names[:5]] + names
             reply = "Обращение за файлом: /original имя_файла\n"+"\n".join(names[:10]) if names else "Сохранённых оригиналов пока нет."
             self.telegram.message(chat, reply)
             return
@@ -373,7 +450,7 @@ class Bot:
                 self.telegram.message(chat, "Ответь /original на своё вложение или выбери имя в /originals.")
                 return
         valid = ORIGINAL_REF.fullmatch(ref)
-        if valid and valid[1] == str(chat):
+        if (valid and valid[1] == str(chat)) or GROUP_ORIGINAL_REF.fullmatch(ref):
             file = self.directory / ref
             if file.is_file():
                 with file.open("rb") as stream:
@@ -635,7 +712,11 @@ class Bot:
         now = int(time.time())
         for batch in self.event_writes.due(offset, now):
             self.event_writes.postpone(batch, now + 120)
-            sheets = self.registered_sheet(batch.user)
+            try:
+                sheets = self.registered_sheet(batch.user)
+            except ProviderError as error:
+                logging.warning("Проверка доступа к БАЗЕ: %s", error)
+                continue
             if sheets is None:
                 continue
             result = self.verify_event(batch, sheets)
@@ -724,6 +805,12 @@ def main():
         if "TRACKER_RICH_RULES_REF" in os.environ:
             bot.rules = RichRules(session, os.environ["TRACKER_RICH_RULES_REF"])
         bot.free_start = pilot and os.environ.get("TRACKER_FREE_START") == "1"
+        if raw_accounts := os.environ.get("TRACKER_PILOT_GOOGLE_ACCOUNTS"):
+            bot.google_accounts = verified_google_accounts(raw_accounts)
+        if raw_groups := os.environ.get("TRACKER_QUIET_GROUPS"):
+            if bot.rules is None or model is None:
+                raise ProviderError("RX", "quiet groups require live Rich rules and a model")
+            bot.quiet_groups = QuietGroups(bot, account["id"], configured_tracking_groups(raw_groups))
         if "TRACKER_AI_DAILY_CALLS" in os.environ:
             raw_limit = os.environ["TRACKER_AI_DAILY_CALLS"]
             limit = int(raw_limit) if re.fullmatch(r"[0-9]{1,7}", raw_limit) else 0

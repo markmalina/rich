@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 
 import argparse
+import json
 import os
 import re
 from uuid import uuid4
@@ -20,6 +21,25 @@ REGISTRY_HEADERS = ["БАЗА", "Face", "Лист Face"]
 WRITE_REJECTED = {400, 401, 403, 429}
 OAUTH_KEYS = ("TRACKER_OAUTH_CLIENT_ID", "TRACKER_OAUTH_CLIENT_SECRET", "TRACKER_OAUTH_REFRESH_TOKEN")
 PILOT_REQUIRED = (*OAUTH_KEYS, "TRACKER_PILOT_REGISTRY_ID")
+FILE_ID = re.compile(r"[A-Za-z0-9_-]{1,200}")
+
+
+def verified_google_accounts(raw):
+    accounts = json.loads(raw)
+    if not isinstance(accounts, dict):
+        raise ValueError("expected Telegram to Google identity mapping")
+    result = {}
+    addresses = set()
+    for user, email in accounts.items():
+        if (not re.fullmatch(r"[1-9][0-9]{0,17}", user) or not isinstance(email, str) or
+                not re.fullmatch(r"[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9.-]+", email) or len(email) > 254):
+            raise ValueError("invalid Google identity mapping")
+        address = email.casefold()
+        if address in addresses:
+            raise ValueError("ambiguous Google identity")
+        addresses.add(address)
+        result[int(user)] = address
+    return result
 
 
 def oauth_session(client_id, client_secret, refresh_token):
@@ -50,6 +70,53 @@ class PilotProvisioner:
 
     def google(self, method, url, **kwargs):
         return request(self.session, "Google pilot", method, url, timeout=30, **kwargs).json()
+
+    def base_metadata(self, file_id):
+        if not FILE_ID.fullmatch(file_id):
+            raise ProviderError("RX pilot", "invalid spreadsheet ID")
+        url = f"{DRIVE_URL}/{file_id}"
+        metadata = self.google("GET", url, params={
+            "fields": "id,mimeType,ownedByMe,owners(emailAddress),trashed,capabilities(canEdit),appProperties",
+        })
+        if (metadata.get("id") != file_id or metadata.get("mimeType") != SHEET_MIME
+                or metadata.get("trashed") is not False or metadata.get("capabilities", {}).get("canEdit") is not True):
+            raise ProviderError("RX pilot", "spreadsheet unavailable")
+        return url, metadata
+
+    def external_base(self, file_id, email):
+        _, metadata = self.base_metadata(file_id)
+        owners = metadata.get("owners", [])
+        if (len(owners) != 1 or owners[0].get("emailAddress", "").casefold() != email
+                or metadata.get("ownedByMe") is not False):
+            raise ProviderError("RX pilot", "ownership not verified")
+        return Sheets(file_id, session=self.session)
+
+    def share_managed_base(self, state, email):
+        url, metadata = self.base_metadata(state["base"])
+        if (not state.get("ready") or metadata.get("ownedByMe") is not True
+                or metadata.get("appProperties", {}).get("rxPilot") != state["key"] + "-base"):
+            raise ProviderError("RX pilot", "managed base ownership not verified")
+        url += "/permissions"
+
+        def check():
+            result = self.google("GET", url, params={
+                "fields": "nextPageToken,permissions(type,role,emailAddress,deleted)", "pageSize": 100,
+            })
+            permissions = [item for item in result.get("permissions", []) if not item.get("deleted")]
+            if result.get("nextPageToken") or any(
+                item.get("type") != "user" or
+                (item.get("role") != "owner" and item.get("emailAddress", "").casefold() != email)
+                for item in permissions
+            ):
+                raise ProviderError("RX pilot", "unexpected sharing configuration")
+            return any(item.get("emailAddress", "").casefold() == email and item.get("role") == "writer"
+                       for item in permissions)
+
+        if not check():
+            self.google("POST", url, params={"fields": "id", "sendNotificationEmail": "false"},
+                        json={"type": "user", "role": "writer", "emailAddress": email})
+            if not check():
+                raise ProviderError("RX pilot", "Google writer access not confirmed")
 
     def verify_registry(self, expected_email):
         account = self.google("GET", DRIVE_ABOUT_URL, params={"fields": "user(emailAddress)"})

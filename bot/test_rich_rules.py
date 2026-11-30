@@ -33,6 +33,9 @@ class RuleSheet(FakeGoogle):
             return [[self.local]]
         if area == "'Входящие'!I1":
             return [[REVISION_HEADER]]
+        if area.startswith("'Входящие'!F"):
+            row = int(area.rpartition("F")[2]) - 2
+            return [[self.inbox[row][5]]]
         if area.startswith("'Входящие'!I"):
             return self.stamps.get(area, [])
         return super().read(area)

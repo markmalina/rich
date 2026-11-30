@@ -95,7 +95,7 @@ class EventWrites:
     def due(self, offset, now):
         return [self.decode(row) for row in self.db.execute("""
             SELECT user, origin, update_id, spreadsheet, rows, fallback, question, sent, rules_revision
-            FROM event_writes WHERE update_id < ? AND next_check <= ?
+            FROM event_writes WHERE update_id < ? AND next_check <= ? AND origin NOT GLOB 'tgg-*'
             ORDER BY next_check, update_id LIMIT 2
         """, (offset, now)).fetchall()]
 

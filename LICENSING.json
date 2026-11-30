@@ -42,6 +42,8 @@
     "bot/ledger.py": "AGPL-3.0-only",
     "bot/main.py": "AGPL-3.0-only",
     "bot/rich_rules.py": "AGPL-3.0-only",
+    "bot/quiet_groups.py": "AGPL-3.0-only",
+    "bot/test_quiet_groups.py": "AGPL-3.0-only",
     "bot/test_rich_rules.py": "AGPL-3.0-only",
     "bot/coaching.py": "AGPL-3.0-only",
     "bot/ai_quota.py": "AGPL-3.0-only",

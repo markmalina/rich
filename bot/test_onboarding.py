@@ -10,11 +10,44 @@ from unittest.mock import Mock, patch
 
 from .ledger import MOSCOW
 from .main import Bot
-from .onboarding import DRIVE_URL, REGISTRY, REGISTRY_HEADERS, PilotProvisioner
+from .onboarding import DRIVE_URL, REGISTRY, REGISTRY_HEADERS, SHEET_MIME, PilotProvisioner, verified_google_accounts
 from .providers import ProviderError
 
 
 class ProvisionerTest(unittest.TestCase):
+    def test_external_owner_requires_the_verified_google_identity_and_write_access(self):
+        pilot = PilotProvisioner(Mock(), "registry")
+        request = {"id": "private-base", "mimeType": SHEET_MIME, "ownedByMe": False, "trashed": False,
+                   "capabilities": {"canEdit": True}, "owners": [{"emailAddress": "b@example.test"}]}
+        with patch.object(pilot, "google", return_value=request):
+            self.assertEqual(pilot.external_base("private-base", "b@example.test").spreadsheet_id, "private-base")
+            with self.assertRaisesRegex(ProviderError, "ownership"):
+                pilot.external_base("private-base", "a@example.test")
+            request["capabilities"]["canEdit"] = False
+            with self.assertRaisesRegex(ProviderError, "unavailable"):
+                pilot.external_base("private-base", "b@example.test")
+        with self.assertRaisesRegex(ValueError, "ambiguous"):
+            verified_google_accounts('{"7":"a@example.test","8":"A@example.test"}')
+
+    def test_managed_access_reads_after_write_and_reopens_without_resharing(self):
+        pilot = PilotProvisioner(Mock(), "registry")
+        state = {"base": "private-base", "ready": True, "key": "a"}
+        metadata = {"id": "private-base", "mimeType": SHEET_MIME, "ownedByMe": True, "trashed": False,
+                    "capabilities": {"canEdit": True}, "appProperties": {"rxPilot": "a-base"}}
+        owner = {"type": "user", "role": "owner", "emailAddress": "drive@example.test"}
+        writer = {"type": "user", "role": "writer", "emailAddress": "b@example.test"}
+        with patch.object(pilot, "google", side_effect=[
+            metadata, {"permissions": [owner]}, {"id": "google-permission"}, {"permissions": [owner, writer]},
+            metadata, {"permissions": [owner, writer]}, metadata, {"permissions": [owner, writer]},
+        ]) as google:
+            pilot.share_managed_base(state, "b@example.test")
+            pilot.share_managed_base(state, "b@example.test")
+            with self.assertRaisesRegex(ProviderError, "sharing configuration"):
+                pilot.share_managed_base(state, "a@example.test")
+        creates = [call for call in google.call_args_list if call.args[0] == "POST"]
+        self.assertEqual(len(creates), 1)
+        self.assertEqual(creates[0].kwargs["json"], writer)
+
     def test_two_registrations_use_distinct_pairs_and_reopen_saved_base(self):
         pilot = PilotProvisioner(Mock(), "registry")
         pilot.registry = Mock()
