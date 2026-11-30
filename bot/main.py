@@ -31,6 +31,7 @@ from .pilot_check import (
     verify_telegram,
 )
 from .providers import Model, ProviderError, RecipientUnavailable, ScriptSheets, Sheets, Telegram
+from .rich_rules import LOCAL_RULES, RichRules
 from .rx_acceptance import Acceptance, serve_operator
 from .sales import Sales
 from .voice_check import VoiceCheck
@@ -59,6 +60,12 @@ AMOUNT_VALUE = re.compile(
 def verify_ledger_schema(sheets):
     if sheets.read(f"'{INBOX}'!A1:H1") != [INBOX_HEADERS] or sheets.read(f"'{EVENTS}'!I1") != [["ID входящего"]]:
         raise ProviderError("Google Sheets", "unsupported ledger schema")
+
+
+def retryable(error):
+    return error.status in {"connection", 408, 429} or (
+        type(error.status) is int and 500 <= error.status < 600
+    )
 
 
 def media_mime(media):
@@ -109,6 +116,8 @@ class Bot:
         self.operations = None
         self.rx_acceptance = None
         self.ai_quota = None
+        self.rules = None
+        self.free_start = False
         self.instructions = (ROOT / "tracking/telegram-prompt.md").read_text(encoding="utf-8")
         self.db = sqlite3.connect(directory / "bot.sqlite")
         self.db.execute("CREATE TABLE IF NOT EXISTS state (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
@@ -229,7 +238,7 @@ class Bot:
         now = int(time.time())
         for update_id, user, received, payload in self.inbox_writes.due(offset, now):
             self.inbox_writes.postpone(update_id, now + 120)
-            if self.registered_sheet(user) is None:
+            if self.registered_sheet(user) is None and not (self.free_start and self.provisioner and user != self.owner):
                 continue
             try:
                 self.dispatch(update_id, json.loads(payload), dt.datetime.fromisoformat(received), recovering=True)
@@ -281,14 +290,35 @@ class Bot:
             bot = Bot(self.telegram, None, self.model, directory, user,
                       event_writes=self.event_writes, inbox_writes=self.inbox_writes)
             bot.ai_quota = self.ai_quota
+            bot.rules = self.rules
             try:
+                files = bot.get("files")
+                existing = bool(files and files.get("ready"))
+                start = (message.get("text") or "").partition(" ")[0] == "/start"
+                if self.free_start and not existing:
+                    if start and not bot.get("free_start"):
+                        bot.put("free_start", True)
+                    elif not bot.get("free_start"):
+                        bot.telegram.message(user, "Чтобы подключить частный дневник Rich, нажми /start. "
+                                             "RX бесплатно сохраняет твои отметки в отдельной «БАЗЕ» "
+                                             "и расшифровывает голосовые для учёта.")
+                        return
                 try:
-                    bot.sheets = self.provisioner.provision(bot.get("files"), lambda state: bot.put("files", state))
+                    bot.sheets = self.provisioner.provision(files, lambda state: bot.put("files", state))
+                    if self.free_start and start:
+                        verify_ledger_schema(bot.sheets)
                 except ProviderError as error:
+                    if self.free_start:
+                        logging.warning("Бесплатное подключение RX: %s", error)
+                        raise InboxPending() from None
                     if recovering:
                         raise
                     logging.warning("Подключение RX: %s", error)
                     bot.telegram.message(user, "Подготовка «БАЗЫ» пока не завершилась. Пришли сообщение ещё раз позже.")
+                    return
+                if self.free_start and start:
+                    ready = "Твоя «БАЗА» подключена." if existing else "Я создал для тебя частную «БАЗУ»."
+                    bot.telegram.message(user, ready + " Что будем отмечать?")
                     return
                 bot.handle(update_id, message, received)
             finally:
@@ -379,10 +409,11 @@ class Bot:
         except Clarification as error:
             self.reply(update_id, chat, str(error), self.get("question"))
 
-    def stage_records(self, update_id, chat, events, origin, received, actions, previous):
+    def stage_records(self, update_id, chat, events, origin, received, actions, previous, *, rules_revision=None):
         weights = self.sheets.read("'Действия'!I2")
         rows, fallback = ledger_rows(events, origin, received, actions, weights[0][0] if weights else None)
-        batch = EventWrite(chat, origin, update_id, self.sheets.spreadsheet_id, rows, fallback, previous)
+        batch = EventWrite(chat, origin, update_id, self.sheets.spreadsheet_id, rows, fallback, previous,
+                           rules_revision=rules_revision)
         if self.event_writes.stage(batch):
             self.answer_event(batch)
         else:
@@ -477,21 +508,30 @@ class Bot:
                         self.reply(update_id, chat, problem, self.get("question"))
                         return
                     extracted = self.model.transcribe("voice.ogg", original.read_bytes(), mime)
-            except ProviderError:
+            except ProviderError as error:
+                if self.rules is not None and retryable(error):
+                    raise InboxPending() from None
                 self.reply(update_id, chat, MODEL_UNAVAILABLE, self.get("question"))
                 return
             self.sheets.update(f"'{INBOX}'!F{idx}", [[extracted]])
 
         previous = self.get("question")
+        revision = None
+        if self.rules is None:
+            instructions = self.instructions
+            local_rules = self.sheets.read(LOCAL_RULES)
+        else:
+            try:
+                revision, instructions, local_rules = self.rules.read(self.sheets)
+            except ProviderError as error:
+                logging.warning("Правила записи RX: %s", error)
+                raise InboxPending() from None
         if problem := self.allow_model():
             self.reply(update_id, chat, problem, previous)
             return
-        action_rows = self.sheets.read("'Действия'!A2:G")
-        actions = action_catalog(action_rows)
-        local_rules = self.sheets.read("'Правило'!A7:D50")
+        actions = action_catalog(self.sheets.read("'Действия'!A2:G"))
         sent = dt.datetime.fromtimestamp(message["date"], MOSCOW)
         image = (original.read_bytes(), mime) if mime in IMAGE_TYPES else None
-        instructions = self.instructions
         if local_rules:
             instructions += "\n\nЛичные правила этой БАЗЫ (применять в рамках поддерживаемой схемы):\n" + "\n".join(
                 " ".join(str(value) for value in row if value != "") for row in local_rules
@@ -504,6 +544,8 @@ class Bot:
                 "previous_question": previous,
             }, PLAN_SCHEMA, image)
         except ProviderError as error:
+            if self.rules is not None and retryable(error):
+                raise InboxPending() from None
             response = ("Входящее сохранено. Уточни текстом, что нужно записать или найти."
                         if error.status == "no plan" else MODEL_UNAVAILABLE)
             self.reply(update_id, chat, response, previous)
@@ -525,7 +567,8 @@ class Bot:
         try:
             match plan["decision"]:
                 case "record":
-                    self.stage_records(update_id, chat, plan["events"], event_source, event_received, actions, keep_question)
+                    self.stage_records(update_id, chat, plan["events"], event_source, event_received, actions,
+                                       keep_question, rules_revision=revision)
                     return
                 case "query":
                     result = summarize_query(self.sheets.read(f"'{EVENTS}'!A2:O"), actions, plan["query"], sent.date())
@@ -678,6 +721,9 @@ def main():
         logging.info("Telegram @%s: %s", account["username"],
                      "режим без БАЗЫ" if telegram_only else "готов принимать личные сообщения")
         bot = Bot(telegram, sheets, model, data, int(owner) if owner else None, provisioner)
+        if "TRACKER_RICH_RULES_REF" in os.environ:
+            bot.rules = RichRules(session, os.environ["TRACKER_RICH_RULES_REF"])
+        bot.free_start = pilot and os.environ.get("TRACKER_FREE_START") == "1"
         if "TRACKER_AI_DAILY_CALLS" in os.environ:
             raw_limit = os.environ["TRACKER_AI_DAILY_CALLS"]
             limit = int(raw_limit) if re.fullmatch(r"[0-9]{1,7}", raw_limit) else 0

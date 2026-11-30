@@ -151,9 +151,11 @@ class PilotProvisioner:
         sheets = Sheets(file_id, session=self.session)
         header = [cell["userEnteredValue"]["stringValue"]
                   for cell in resource["sheets"][0]["data"][0]["rowData"][0]["values"]]
+        if not face:
+            header = INBOX_HEADERS
         first = "'События'!A1:J1" if face else "'Входящие'!A1:H1"
         if sheets.read(first) != [header] or (not face and
-                (header != INBOX_HEADERS or sheets.read("'События'!I1") != [["ID входящего"]])):
+                sheets.read("'События'!I1") != [["ID входящего"]]):
             raise ProviderError("RX pilot", "workbook headers not confirmed")
         return default
 

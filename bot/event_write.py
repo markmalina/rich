@@ -39,6 +39,7 @@ class EventWrite:
     fallback: str
     question: dict | None
     sent: bool = False
+    rules_revision: str | None = None
 
 
 class EventWrites:
@@ -57,18 +58,20 @@ class EventWrites:
         columns = {row[1] for row in self.db.execute("PRAGMA table_info(event_writes)")}
         if "queued_at" not in columns:
             self.db.execute("ALTER TABLE event_writes ADD COLUMN queued_at INTEGER")
+        if "rules_revision" not in columns:
+            self.db.execute("ALTER TABLE event_writes ADD COLUMN rules_revision TEXT")
         self.db.execute("UPDATE event_writes SET queued_at=CAST(strftime('%s','now') AS INTEGER) WHERE queued_at IS NULL")
         self.db.commit()
 
     @staticmethod
     def decode(row):
-        user, origin, update_id, spreadsheet, rows, fallback, question, sent = row
+        user, origin, update_id, spreadsheet, rows, fallback, question, sent, revision = row
         return EventWrite(user, origin, update_id, spreadsheet, json.loads(rows), fallback, json.loads(question),
-                          bool(sent))
+                          bool(sent), revision)
 
     def find(self, user, update_id):
         row = self.db.execute("""
-            SELECT user, origin, update_id, spreadsheet, rows, fallback, question, sent
+            SELECT user, origin, update_id, spreadsheet, rows, fallback, question, sent, rules_revision
             FROM event_writes WHERE user = ? AND update_id = ?
         """, (user, update_id)).fetchone()
         return self.decode(row) if row else None
@@ -81,15 +84,17 @@ class EventWrites:
     def stage(self, batch):
         with self.db:
             saved = self.db.execute("""
-                INSERT INTO event_writes (user, origin, update_id, spreadsheet, rows, fallback, question, queued_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, CAST(strftime('%s','now') AS INTEGER)) ON CONFLICT(user, origin) DO NOTHING
+                INSERT INTO event_writes (user, origin, update_id, spreadsheet, rows, fallback, question,
+                                          rules_revision, queued_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, CAST(strftime('%s','now') AS INTEGER))
+                ON CONFLICT(user, origin) DO NOTHING
             """, (batch.user, batch.origin, batch.update_id, batch.spreadsheet, json.dumps(batch.rows),
-                  batch.fallback, json.dumps(batch.question)))
+                  batch.fallback, json.dumps(batch.question), batch.rules_revision))
         return bool(saved.rowcount)
 
     def due(self, offset, now):
         return [self.decode(row) for row in self.db.execute("""
-            SELECT user, origin, update_id, spreadsheet, rows, fallback, question, sent
+            SELECT user, origin, update_id, spreadsheet, rows, fallback, question, sent, rules_revision
             FROM event_writes WHERE update_id < ? AND next_check <= ?
             ORDER BY next_check, update_id LIMIT 2
         """, (offset, now)).fetchall()]
@@ -113,6 +118,14 @@ class EventWrites:
             return self.verify(batch, sheets)
         if any(row and row[0] == batch.origin for row in sheets.read(f"'{EVENTS}'!I2:L")):
             return "existing"
+        if batch.rules_revision:
+            area = f"'{INBOX}'!I{lookup}"
+            stamp = [[batch.rules_revision]]
+            prior = sheets.read(area)
+            if not prior or prior == [[""]]:
+                sheets.update(area, stamp)
+            if sheets.read(area) != stamp:
+                raise ProviderError("Rich", "rules revision not confirmed")
         sheets.update(f"'{INBOX}'!G{lookup}", [[batch.fallback]])
         with self.db:
             claimed = self.db.execute(

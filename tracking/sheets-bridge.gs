@@ -4,7 +4,7 @@
 const RX_READ = new Set([
   "'Входящие'!A1:H1", "'Входящие'!A2:A", "'События'!I1",
   "'События'!A2:O", "'События'!I2:L", "'Действия'!A2:G",
-  "'Действия'!I2", "'Правило'!A7:D50"
+  "'Действия'!I2", "'Правило'!A3:B5", "'Правило'!A7:D50", "'Входящие'!I1"
 ]);
 
 function doPost(event) {
@@ -34,7 +34,7 @@ function rxAuthorized_(candidate, token) {
 function rxValues_(body, spreadsheet) {
   const range = body.range;
   if (typeof range !== 'string') return {error: 'unsupported operation'};
-  if (body.operation === 'read' && (RX_READ.has(range) || /^'Входящие'!F(?:[2-9]|[1-9][0-9]{1,6})$/.test(range))) {
+  if (body.operation === 'read' && (RX_READ.has(range) || /^'Входящие'![FI](?:[2-9]|[1-9][0-9]{1,6})$/.test(range))) {
     const result = Sheets.Spreadsheets.Values.get(spreadsheet, range, {valueRenderOption: 'UNFORMATTED_VALUE'});
     return {values: result.values || []};
   }
@@ -46,8 +46,9 @@ function rxValues_(body, spreadsheet) {
     });
     return {updated_rows: result.updates.updatedRows};
   }
-  if (body.operation === 'update' && /^'Входящие'![FG](?:[2-9]|[1-9][0-9]{1,6})$/.test(range) &&
-      rxRows_(body.rows, 1, 1) && typeof body.rows[0][0] === 'string') {
+  if (body.operation === 'update' && /^'Входящие'![FGI](?:[2-9]|[1-9][0-9]{1,6})$/.test(range) &&
+      rxRows_(body.rows, 1, 1) && typeof body.rows[0][0] === 'string' &&
+      (!range.startsWith("'Входящие'!I") || /^[0-9a-f]{40}$/.test(body.rows[0][0]))) {
     Sheets.Spreadsheets.Values.update({values: body.rows}, spreadsheet, range, {valueInputOption: 'RAW'});
     return {updated_rows: 1};
   }

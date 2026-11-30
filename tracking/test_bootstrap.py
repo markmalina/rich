@@ -4,6 +4,7 @@
 import unittest
 
 from bot.ledger import FINANCE_ACTIONS, INBOX_HEADERS
+from bot.rich_rules import REVISION_HEADER
 
 from .bootstrap import setup_requests, workbook
 
@@ -14,7 +15,8 @@ class BootstrapTest(unittest.TestCase):
         sheets = {sheet["properties"]["title"]: sheet for sheet in base["sheets"]}
         self.assertEqual(list(sheets), ["Входящие", "События", "Действия", "Правило", "Faces", "Экспорт Faces"])
         rows = sheets["Входящие"]["data"][0]["rowData"]
-        self.assertEqual([cell["userEnteredValue"]["stringValue"] for cell in rows[0]["values"]], INBOX_HEADERS)
+        self.assertEqual([cell["userEnteredValue"]["stringValue"] for cell in rows[0]["values"]],
+                         [*INBOX_HEADERS, REVISION_HEADER])
         self.assertEqual(sheets["События"]["data"][0]["rowData"][0]["values"][8]["userEnteredValue"],
                          {"stringValue": "ID входящего"})
         self.assertGreaterEqual(sheets["Правило"]["properties"]["gridProperties"]["columnCount"], 4)
