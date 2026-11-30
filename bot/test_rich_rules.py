@@ -10,7 +10,7 @@ from unittest.mock import Mock
 
 from .event_write import EVENTS, INBOX
 from .ledger import INBOX_HEADERS
-from .main import OWNER_VOICE_PROBE_CAPTION, Bot, bound_base_ids
+from .main import OWNER_VOICE_PROBE_CAPTION, Bot, bound_base_ids, pilot_user_ids
 from .providers import ProviderError
 from .rich_rules import LOCAL_RULES, REVISION_HEADER, RULE_TAB, RichRules
 from .test_tracker import FakeGoogle, NOW, event
@@ -113,6 +113,12 @@ class LiveRulesTest(unittest.TestCase):
 
 
 class FreeStartTest(unittest.TestCase):
+    def test_pilot_allowlist_accepts_only_positive_telegram_ids(self):
+        self.assertEqual(pilot_user_ids("[8, 9]"), {8, 9})
+        for raw in ('{}', '["8"]', '[true]', '[-8]', '[0]', '[1000000000000000000]'):
+            with self.subTest(raw=raw), self.assertRaises(ValueError):
+                pilot_user_ids(raw)
+
     def test_queued_start_and_first_report_reuse_the_pair_after_restart(self):
         telegram, sheet, provisioner, model = Mock(), RuleSheet(), Mock(), Mock()
         model.plan.return_value = {
@@ -134,18 +140,27 @@ class FreeStartTest(unittest.TestCase):
         message = {"chat": {"id": 8}, "from": {"id": 8}, "message_id": 1,
                    "text": "/start", "date": int(NOW.timestamp())}
         report = dict(message, message_id=2, text="Съел 80 г гранолы")
+        outsider = dict(message, chat={"id": 9}, **{"from": {"id": 9}})
         with TemporaryDirectory() as root:
             bot = Bot(telegram, None, model, Path(root), 7, provisioner)
             bot.free_start = True
+            bot.pilot_users = {8}
+            bot.dispatch(1, outsider, NOW)
+            provisioner.provision.assert_not_called()
+            self.assertFalse(bot.participant_directory(9).exists())
             bot.process_private(1, message, NOW)
             bot.process_private(2, report, NOW)
             bot.db.close()
             bot = Bot(telegram, None, model, Path(root), 7, provisioner)
             bot.free_start = True
+            bot.pilot_users = {8}
             try:
                 bot.reconcile_inbox(3)
                 bot.reconcile_inbox(3)
                 bot.process_private(3, dict(message, message_id=3), NOW)
+                self.assertIsNotNone(bot.registered_sheet(8))
+                bot.pilot_users = set()
+                self.assertIsNone(bot.registered_sheet(8))
             finally:
                 bot.db.close()
         self.assertEqual(len(sheet.events), 1)
