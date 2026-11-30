@@ -1,6 +1,8 @@
 # SPDX-FileCopyrightText: 2026 System Rich contributors
 # SPDX-License-Identifier: AGPL-3.0-only
 
+from hashlib import sha256
+import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -8,7 +10,7 @@ from unittest.mock import Mock
 
 from .event_write import EVENTS, INBOX
 from .ledger import INBOX_HEADERS
-from .main import Bot, bound_base_ids
+from .main import OWNER_VOICE_PROBE_CAPTION, Bot, bound_base_ids
 from .providers import ProviderError
 from .rich_rules import LOCAL_RULES, REVISION_HEADER, RULE_TAB, RichRules
 from .test_tracker import FakeGoogle, NOW, event
@@ -153,6 +155,44 @@ class FreeStartTest(unittest.TestCase):
 
 
 class BoundBaseTest(unittest.TestCase):
+    def test_marked_native_voice_reaches_only_bound_base_and_is_single_use(self):
+        owner, copy, telegram, model, rules = RuleSheet(), RuleSheet(), Mock(), Mock(), Mock()
+        copy.spreadsheet_id = "copy"
+        rules.read.return_value = ("a" * 40, "Общие правила", [])
+        model.transcribe.return_value = "На завтрак съел 80 г гранолы"
+        model.plan.return_value = {
+            "decision": "record", "continues": False, "message": "",
+            "events": [event("fact", action="Завтрак", quantity=80, unit="г")],
+        }
+        sample = Path(__file__).with_name("voice-sample.ogg").read_bytes()
+        telegram.media.side_effect = [b"wrong", sample]
+        message = {"chat": {"id": 7, "type": "private"}, "from": {"id": 7}, "message_id": 5,
+                   "caption": OWNER_VOICE_PROBE_CAPTION, "date": int(NOW.timestamp()),
+                   "voice": {"file_id": "fixture", "mime_type": "audio/ogg"}}
+        with TemporaryDirectory() as root:
+            directory = Path(root)
+            bot = Bot(telegram, owner, model, directory, 7)
+            bot.install_bound_sheets({8: copy}, rules)
+            bot.configure_owner_voice_probe(json.dumps({"profile": 8, "sha256": sha256(sample).hexdigest()}))
+            bot.rx_acceptance = Mock()
+            try:
+                updates = [{"update_id": i, "message": dict(message, message_id=i)} for i in (5, 6, 7)]
+                bot.receive(updates)
+                for update in updates:
+                    bot.process_update(update)
+                self.assertFalse(owner.inbox)
+                self.assertFalse(owner.events)
+                self.assertEqual(len(copy.inbox), 1)
+                self.assertEqual(len(copy.events), 1)
+                self.assertEqual(copy.inbox[0][0:4:3], ["tg-7-6", ""])
+                self.assertEqual((directory / "owner-voice-probe/tg-7-6.ogg").read_bytes(), sample)
+                model.transcribe.assert_called_once_with("voice.ogg", sample, "audio/ogg")
+                bot.rx_acceptance.process.assert_not_called()
+                bot.originals(message, "/original tg-7-6.ogg")
+                self.assertEqual(telegram.api.call_args.args[0], "sendDocument")
+            finally:
+                bot.db.close()
+
     def test_binding_prevents_owner_or_file_reuse(self):
         for raw in ('{"7":"copy"}', '{"8":"original"}', '{"8":"copy","9":"copy"}'):
             with self.subTest(raw=raw), self.assertRaises(ValueError):
