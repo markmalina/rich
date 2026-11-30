@@ -259,6 +259,23 @@ class ProviderContractTest(unittest.TestCase):
                 client.media("voice", MAX_MEDIA+1)
             self.assertEqual(request.call_count, 4)
 
+    def test_transcription_uses_the_language_parameter_for_the_configured_model(self):
+        response = Mock()
+        response.json.return_value = {"text": "Медитировал двадцать две минуты."}
+        configurations = [
+            ("gpt-transcribe", "ru", {"languages[]": "ru"}),
+            ("gpt-4o-transcribe", "ru", {"language": "ru"}),
+            ("gpt-transcribe", None, {}),
+        ]
+        with patch("bot.providers.request", return_value=response) as request:
+            for model, language, fields in configurations:
+                with self.subTest(model=model, language=language):
+                    client = Model(Mock(), "synthetic-key", "fixture", model, language)
+                    self.assertEqual(client.transcribe("voice.ogg", b"test", "audio/ogg"),
+                                     "Медитировал двадцать две минуты.")
+                    self.assertEqual(request.call_args.kwargs["data"], {"model": model, **fields})
+                    self.assertEqual(request.call_args.kwargs["files"], {"file": ("voice.ogg", b"test", "audio/ogg")})
+
     def test_model_rejects_nested_wrong_types_and_accepts_valid_plan(self):
         client = Model(Mock(), "synthetic-key", "fixture", "fixture")
         valid = plan("record", events=[event("fact", action="Завтрак", quantity=80)])

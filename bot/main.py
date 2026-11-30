@@ -855,7 +855,8 @@ def main():
         provisioner = None
         if not telegram_only and not ai_disabled:
             model = Model(session, os.environ["OPENAI_API_KEY"], os.environ.get("TRACKER_MODEL", "gpt-5.4-mini"),
-                          os.environ.get("TRACKER_TRANSCRIBE_MODEL", "gpt-transcribe"))
+                          os.environ.get("TRACKER_TRANSCRIBE_MODEL", "gpt-transcribe"),
+                          os.environ.get("TRACKER_TRANSCRIBE_LANGUAGE"))
         if pilot:
             provisioner = PilotProvisioner(oauth_session(*(os.environ[name] for name in OAUTH_KEYS)),
                                            os.environ["TRACKER_PILOT_REGISTRY_ID"])
