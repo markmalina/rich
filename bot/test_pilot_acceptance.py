@@ -12,7 +12,7 @@ from urllib.parse import unquote
 
 from .group_telegram import GroupTelegram, configured_groups
 from .ledger import MOSCOW
-from .main import Bot
+from .main import Bot, INBOX_QUEUED
 from .onboarding import DRIVE_URL, REGISTRY, REGISTRY_HEADERS, SHEET_MIME, PilotProvisioner
 from .providers import ProviderError, SHEETS_URL
 from .test_tracker import FakeGoogle, event
@@ -156,6 +156,20 @@ def membership(update, user, status):
 
 
 class PilotAcceptanceTest(unittest.TestCase):
+    def test_acknowledges_each_new_queued_message_without_duplicate(self):
+        google, telegram = FakeGoogle(), Mock()
+        with tempfile.TemporaryDirectory() as directory:
+            bot = Bot(telegram, google, None, Path(directory), OWNER)
+            with closing(bot.db), patch.object(google, "append", side_effect=ProviderError("Apps Script", "connection")):
+                first = message(100, OWNER, "Пришёл первый вопрос")
+                second = message(101, OWNER, "Где я отступил от Манифеста?")
+                for update in (first, second, second):
+                    bot.receive([update])
+                    bot.process_update(update)
+                self.assertEqual(telegram.message.call_count, 2)
+                telegram.message.assert_called_with(OWNER, INBOX_QUEUED)
+                self.assertEqual(bot.db.execute("SELECT COUNT(*) FROM deferred_inbox").fetchone(), (2,))
+
     def test_late_inbox_append_survives_restart_without_blocking_other_profiles(self):
         google, telegram, owner_sheet = PilotGoogle(), PilotTelegram(), FakeGoogle()
         late = []

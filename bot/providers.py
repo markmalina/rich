@@ -358,6 +358,12 @@ class ScriptSheets:
             raise ProviderError("Apps Script", "invalid diary response")
         return title, values
 
+    def capture_inbox(self, row):
+        index = self.call("capture_inbox", "'Входящие'!A:H", [row]).get("row")
+        if type(index) is not int or index < 2:
+            raise ProviderError("Apps Script", "inbox row not confirmed")
+        return index
+
     def append(self, area, rows):
         count = self.call("append", area, rows).get("updated_rows")
         if type(count) is not int or count != len(rows):

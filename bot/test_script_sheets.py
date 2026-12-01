@@ -1,9 +1,11 @@
 # SPDX-FileCopyrightText: 2026 System Rich contributors
 # SPDX-License-Identifier: AGPL-3.0-only
 
+import sqlite3
 import unittest
 from unittest.mock import Mock, patch
 
+from .inbox_write import InboxPending, InboxWrites
 from .providers import ProviderError, ScriptSheets
 
 
@@ -50,3 +52,31 @@ class ScriptSheetsTest(unittest.TestCase):
             self.sheets.read("'Входящие'!A1:H1")
         self.assertEqual(failure.exception.status, "connection")
         self.assertEqual(str(failure.exception), "Apps Script: read/redirect: ReadTimeout")
+
+    def test_deferred_claim_reuses_atomic_capture_after_lost_response(self):
+        db = sqlite3.connect(":memory:")
+        self.addCleanup(db.close)
+        writes = InboxWrites(db)
+        row = ["tg-7-8", 46700, "Telegram", "fixture", "", "", "", ""]
+        with db:
+            db.execute("INSERT INTO inbox_claims VALUES (?,?)", (row[0], self.sheets.spreadsheet_id))
+        with patch.object(self.sheets, "call", side_effect=[ProviderError("Apps Script", "connection"), {"row": 9}]) as call:
+            with self.assertRaises(InboxPending):
+                writes.capture(self.sheets, row)
+            self.assertEqual(writes.capture(self.sheets, row), 9)
+        self.assertEqual(call.call_args_list[0], call.call_args_list[1])
+        self.assertEqual(call.call_args.args, ("capture_inbox", "'Входящие'!A:H", [row]))
+        self.assertIsNone(db.execute("SELECT origin FROM inbox_claims").fetchone())
+
+    def test_old_bridge_cannot_duplicate_an_uncertain_inbox_write(self):
+        db = sqlite3.connect(":memory:")
+        self.addCleanup(db.close)
+        writes = InboxWrites(db)
+        row = ["tg-7-8", 46700, "Telegram", "fixture", "", "", "", ""]
+        with db:
+            db.execute("INSERT INTO inbox_claims VALUES (?,?)", (row[0], self.sheets.spreadsheet_id))
+        unsupported = ProviderError("Apps Script", "operation rejected (unsupported operation)")
+        with patch.object(self.sheets, "call", side_effect=[unsupported, {"values": []}]) as call:
+            with self.assertRaises(InboxPending):
+                writes.capture(self.sheets, row)
+        self.assertEqual([invocation.args[0] for invocation in call.call_args_list], ["capture_inbox", "read"])

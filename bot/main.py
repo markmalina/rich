@@ -60,6 +60,7 @@ EVENT_EXISTS = "С этим входящим уже связаны записи 
 MODEL_UNAVAILABLE = "Входящее сохранено. ИИ сейчас недоступен. Для ручной записи ответь на исходное сообщение командой /record."
 MODEL_LIMIT = "Входящее сохранено. Дневной лимит ИИ исчерпан. Для ручной записи ответь на исходное сообщение командой /record."
 INBOX_WAIT = "Сообщение ожидает сверки с Google. Бот продолжит с исходного сообщения."
+INBOX_QUEUED = "Получила сообщение. Оно в очереди за предыдущим, которое ещё сверяю с БАЗОЙ."
 OWNER_VOICE_PROBE_CAPTION = "Tracker #3 · контроль голоса"
 ORIGINAL_REF = re.compile(r"tg-([0-9]+)-[0-9]+\.(ogg|jpg|png|webp)")
 GROUP_ORIGINAL_REF = re.compile(r"tgg-[0-9]+-[0-9]+\.ogg")
@@ -379,10 +380,11 @@ class Bot:
                 return
             except InboxPending:
                 pass
-        self.inbox_writes.defer(update_id, user, message, received)
-        if not waiting:
+        if self.inbox_writes.defer(update_id, user, message, received):
             try:
-                self.telegram.message(user, INBOX_WAIT)
+                self.telegram.message(user, INBOX_QUEUED if waiting else INBOX_WAIT)
+            except TelegramAccessRevoked:
+                raise
             except ProviderError:
                 logging.warning("Входящие RX: уведомление об ожидании не доставлено")
 

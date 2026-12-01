@@ -6,7 +6,7 @@
 import json
 
 from .event_write import INBOX, inbox_index
-from .providers import ProviderError
+from .providers import ProviderError, ScriptSheets
 
 
 class InboxPending(ProviderError):
@@ -15,6 +15,7 @@ class InboxPending(ProviderError):
 
 
 REJECTED = {400, 401, 403, 429}
+UNSUPPORTED_CAPTURE = "operation rejected (unsupported operation)"
 MEDIA = ("voice", "audio", "document", "photo")
 MEDIA_FIELDS = ("file_id", "file_unique_id", "file_name", "mime_type", "file_size")
 
@@ -58,6 +59,15 @@ class InboxWrites:
         if saved is not None and saved[0] != sheets.spreadsheet_id:
             raise InboxPending()
         try:
+            if isinstance(sheets, ScriptSheets):
+                try:
+                    found = sheets.capture_inbox(row)
+                except ProviderError as error:
+                    if error.status != UNSUPPORTED_CAPTURE:
+                        raise
+                else:
+                    self.clear_claim(origin)
+                    return found
             found = inbox_index(sheets, origin)
             if found is None and saved is None:
                 with self.db:
@@ -86,10 +96,10 @@ class InboxWrites:
 
     def defer(self, update_id, user, message, received):
         with self.db:
-            self.db.execute("""
+            return self.db.execute("""
                 INSERT OR IGNORE INTO deferred_inbox (update_id, user, received, payload, queued_at)
                 VALUES (?, ?, ?, ?, CAST(strftime('%s','now') AS INTEGER))
-            """, (update_id, user, received.isoformat(), json.dumps(message_payload(message))))
+            """, (update_id, user, received.isoformat(), json.dumps(message_payload(message)))).rowcount == 1
 
     def due(self, offset, now):
         return self.db.execute("""
