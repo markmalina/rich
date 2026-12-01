@@ -46,6 +46,13 @@ function rxAuthorized_(candidate, token) {
 function rxValues_(body, spreadsheet) {
   const range = body.range;
   if (body.operation === 'owner_diary_read') return rxOwnerDiaryRead_(spreadsheet, range);
+  if (body.operation === 'capture_inbox' && range === "'Входящие'!A:H") {
+    if (!rxRows_(body.rows, 8, 1) || typeof body.rows[0][0] !== 'string' ||
+        !/^(?:tg-[0-9]+-[0-9]+|tgg-[0-9]+-[0-9]+(?:-r[0-9]+)?|rich-practice-[a-f0-9]{32})$/.test(body.rows[0][0])) {
+      return {error: 'bad request'};
+    }
+    return rxLocked_(() => rxCaptureInbox_(spreadsheet, range, body.rows[0]));
+  }
   if (typeof range !== 'string') return {error: 'unsupported operation'};
   const manifestRange = RX_MANIFEST_RANGE.exec(range);
   const oldManifestRequest = body.operation === 'manifest' && range === "'Манифест'!A1:D50";
@@ -128,6 +135,22 @@ function rxLocked_(work) {
   } finally {
     lock.releaseLock();
   }
+}
+
+function rxCaptureInbox_(spreadsheet, range, row) {
+  const ids = () => Sheets.Spreadsheets.Values.get(spreadsheet, "'Входящие'!A2:A", {
+    valueRenderOption: 'UNFORMATTED_VALUE'
+  }).values || [];
+  const matchingRows = values => values.flatMap((entry, index) => entry[0] === row[0] ? [index + 2] : []);
+  let matches = matchingRows(ids());
+  if (matches.length > 1) return {error: 'conflict'};
+  if (matches.length === 0) {
+    Sheets.Spreadsheets.Values.append({values: [row]}, spreadsheet, range, {
+      valueInputOption: 'RAW', insertDataOption: 'INSERT_ROWS'
+    });
+    matches = matchingRows(ids());
+  }
+  return matches.length === 1 ? {row: matches[0]} : {error: 'conflict'};
 }
 
 function rxReplaceDiaryEvents_(spreadsheet, payload) {

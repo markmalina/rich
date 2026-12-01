@@ -1319,12 +1319,17 @@ class Bot:
         continues = bool(previous and job.get("continues"))
         request = dict(job["request"], extracted_attachment=job.get("extracted"),
                        previous_question=previous if continues else None)
+        evidence, selection = None, None
+        compare_manifest = bool(job.get("query_selection", {}).get("compare_manifest"))
+        pending = previous.get("resume") if previous and previous.get("kind") == "diary_query" else previous
+        plan = {"continues": continues, "extracted": job.get("extracted")}
         for _ in range(DIARY_REVIEW_ATTEMPTS):
             self.question_model_call()
             self.progress_stage(update_id, job["chat"], "Ищу записи в твоей БАЗЕ")
             scoped = {**request, "review_feedback": feedback} if feedback else request
             try:
-                selection = plan_question(self.model, scoped, job["rules"])
+                selection = plan_question(self.model, scoped, job["rules"], compare_manifest=compare_manifest)
+                compare_manifest = selection["compare_manifest"]
                 evidence = self.read_question_evidence(job, selection)
                 if any(part["records"] for part in evidence["sources"].values()):
                     self.progress_stage(update_id, job["chat"], "Готовлю ответ по найденным записям")
@@ -1341,11 +1346,10 @@ class Bot:
             self.question_model_call()
             self.progress_stage(update_id, job["chat"], "Проверяю черновик")
             draft, feedback = reviewer.review(
-                request, {"continues": continues, "extracted": job.get("extracted")}, "query", None, draft,
+                request, plan, "query", None, draft,
                 job["actions"], job["rules"], query_evidence=evidence,
                 on_revision=lambda detail: self.progress_stage(update_id, job["chat"], "Замечание к черновику", detail))
             if not feedback:
-                pending = previous.get("resume") if previous and previous.get("kind") == "diary_query" else previous
                 if clarification:
                     source = [previous["text"], previous["question"]] if continues else []
                     source.extend([request["text"], request["transcript"], job.get("extracted")])
@@ -1353,7 +1357,19 @@ class Bot:
                                "sent": request["sent_at_msk"], "text": "\n".join(filter(None, source))[-6000:],
                                "question": clarification, "resume": pending}
                 return {**job, "draft": draft, "decision": "query", "batch": None, "continues": continues,
-                        "question": pending, "query_selection": selection}
+                        "question": pending, "query_selection": selection, "unconfirmed_answer": False}
+        if evidence is not None:
+            self.question_model_call()
+            self.progress_stage(update_id, job["chat"], "Проверяю, какой результат могу подтвердить")
+            status = ("Прочитала записи, но пока не смогла надёжно подтвердить расхождения с Манифестом "
+                      "за этот период." if compare_manifest else
+                      "Прочитала записи, но пока не смогла подтвердить ответ на твой вопрос.")
+            draft, feedback = reviewer.review(
+                request, {**plan, "unconfirmed_answer": True}, "query", None, status,
+                job["actions"], job["rules"], query_evidence=evidence)
+            if not feedback:
+                return {**job, "draft": draft, "decision": "query", "batch": None, "continues": continues,
+                        "question": pending, "query_selection": selection, "unconfirmed_answer": True}
         raise ProviderError("Дневник", "ответ по БАЗЕ не одобрен. " + feedback)
 
     def verify_question_reply(self, update_id, job):

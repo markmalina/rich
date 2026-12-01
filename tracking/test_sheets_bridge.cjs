@@ -85,6 +85,27 @@ test('writes as literal data and rejects a write to the header', () => {
   assert.equal(calls[1][4].valueInputOption, 'RAW');
 });
 
+test('capture is idempotent on a repeated or previously unconfirmed inbox write', () => {
+  const row = ['tg-7-8', 46700, 'Telegram', '=1+1', '', '', '', ''];
+  let checks = 0;
+  const data = {
+    get ["'Входящие'!A2:A"]() {
+      checks += 1;
+      return checks === 1 ? [['another']] : [['another'], [row[0]]];
+    },
+  };
+  const {post, calls} = fixture(undefined, data);
+  const request = {operation: 'capture_inbox', range: "'Входящие'!A:H", rows: [row]};
+  assert.deepEqual(post(request), {row: 3});
+  assert.deepEqual(post(request), {row: 3});
+  assert.deepEqual(post({...request, spreadsheet_id: 'another'}), {error: 'denied'});
+  assert.deepEqual(post({...request, rows: [['unspecified', ...row.slice(1)]]}), {error: 'bad request'});
+  assert.equal(calls.filter(call => call[0] === 'append').length, 1);
+  const duplicated = fixture(undefined, {"'Входящие'!A2:A": [[row[0]], [row[0]]]});
+  assert.deepEqual(duplicated.post(request), {error: 'conflict'});
+  assert.equal(duplicated.calls.filter(call => call[0] === 'append').length, 0);
+});
+
 
 test('reads typed practice decisions without exposing ordinary personal input', () => {
   const practice = [['rich-practice-' + 'b'.repeat(32), 45601, 'Rich · практика v1', '{}']];

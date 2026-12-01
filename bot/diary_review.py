@@ -113,6 +113,7 @@ class DiaryReviewer:
             checked = self.check("", {
                 **source, "phase": "before_answer", "decision": decision,
                 "proposed_reply": draft, "query_evidence": query_evidence,
+                "unconfirmed_answer": plan.get("unconfirmed_answer", False),
             })
             if checked["verdict"] == "accept":
                 return draft, ""
@@ -140,6 +141,7 @@ class DiaryReviewer:
                 "text": request["text"], "transcript": request["transcript"], "sent_at_msk": request["sent_at_msk"],
                 "extracted_attachment": job["extracted"], "continuation": continuation,
                 "telegram_text": receipt["text"], "query_evidence": job["query_evidence"],
+                "unconfirmed_answer": job.get("unconfirmed_answer", False),
             })
             return "" if checked["verdict"] == "accept" else self.feedback(checked)
         verdict = self.check(job["rules"], {
