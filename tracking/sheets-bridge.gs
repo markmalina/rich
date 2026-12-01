@@ -45,6 +45,7 @@ function rxAuthorized_(candidate, token) {
 
 function rxValues_(body, spreadsheet) {
   const range = body.range;
+  if (body.operation === 'owner_diary_read') return rxOwnerDiaryRead_(spreadsheet, range);
   if (typeof range !== 'string') return {error: 'unsupported operation'};
   const manifestRange = RX_MANIFEST_RANGE.exec(range);
   const oldManifestRequest = body.operation === 'manifest' && range === "'Манифест'!A1:D50";
@@ -90,6 +91,33 @@ function rxValues_(body, spreadsheet) {
     return {updated_rows: 1};
   }
   return {error: 'unsupported operation'};
+}
+
+// Called only from the participant's private route, after the existing workbook binding check.
+function rxOwnerDiaryRead_(spreadsheet, source) {
+  const options = {valueRenderOption: 'UNFORMATTED_VALUE'};
+  if (source === 'manifest') {
+    const {sheets} = Sheets.Spreadsheets.get(spreadsheet, {fields: 'sheets(properties(title))'});
+    const titles = (sheets || []).map(sheet => sheet.properties.title);
+    const title = ['Манифест', 'Правило'].find(name => titles.includes(name));
+    if (!title) return {error: 'request failed'};
+    const range = "'" + title + "'!A1:D";
+    return {sheet: title, values: Sheets.Spreadsheets.Values.get(spreadsheet, range, options).values || []};
+  }
+  if (source === 'actions') {
+    const result = Sheets.Spreadsheets.Values.get(spreadsheet, "'Действия'!A2:I", options);
+    return {sheet: 'Действия', values: result.values || []};
+  }
+  if (source !== 'inbox' && source !== 'time_basis') return {error: 'unsupported operation'};
+  const cols = source === 'inbox' ? ['A2:D', 'F2:F'] : ['A2:A', 'G2:H'];
+  const ranges = cols.map(col => "'Входящие'!" + col);
+  const {valueRanges} = Sheets.Spreadsheets.Values.batchGet(spreadsheet, {...options, ranges});
+  if (!Array.isArray(valueRanges) || valueRanges.length !== 2) return {error: 'request failed'};
+  const [left, right] = valueRanges.map(part => part.values || []);
+  const width = source === 'inbox' ? 4 : 1;
+  const values = Array.from({length: Math.max(left.length, right.length)}, (_, i) =>
+    Array.from({length: width}, (_, j) => (left[i] || [])[j] ?? '').concat(right[i] || []));
+  return {sheet: 'Входящие', values};
 }
 
 function rxLocked_(work) {

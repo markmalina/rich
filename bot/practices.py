@@ -148,6 +148,11 @@ class PracticeBook:
         title = own.group(1).strip() if own else None
         if own and own.re is ROUTINE:
             title = (own[1] + own[2]).strip()
+        if title and chat > 0 and ("?" in title or re.search(
+                r"[.!;]\s*(?:сколько|во сколько|когда|где|что|как|каки[ех]|покажи|скажи|дай|сравни)\b", title, re.I)):
+            # An introductory description can name an existing practice in
+            # a diary question, including an unpunctuated voice transcript.
+            return None
         if title:
             entry = dict(terms(title), version=1, id=key("practice-", actor, source), subject=actor, initiator=actor,
                          basis="owner", status="active", source=source, source_text=raw,
