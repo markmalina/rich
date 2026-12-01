@@ -36,7 +36,7 @@ class DiaryReviewer:
             })
         return details
 
-    def review(self, request, plan, decision, batch, draft, actions, rules=""):
+    def review(self, request, plan, decision, batch, draft, actions, rules="", *, query_evidence=None):
         previous = request.get("previous_question")
         continuation = ({"text": previous["text"], "question": previous["question"]}
                         if previous and plan["continues"] else None)
@@ -45,6 +45,14 @@ class DiaryReviewer:
             "sent_at_msk": request["sent_at_msk"], "extracted_attachment": plan.get("extracted"),
             "continuation": continuation,
         }
+        if decision == "query" and query_evidence is not None:
+            checked = self.check("", {
+                **source, "phase": "before_answer", "decision": decision,
+                "proposed_reply": draft, "query_evidence": query_evidence,
+            })
+            if checked["verdict"] == "accept":
+                return draft, ""
+            return "", self.feedback(checked)
         candidate = self.check(rules, {
             **source, "phase": "before_write", "decision": decision, "proposed_reply": draft,
             "planned_rows": self.describe(batch.rows, actions, batch.fallback) if batch else [],
@@ -61,6 +69,14 @@ class DiaryReviewer:
                         if previous and job["continues"] else None)
         batch = job["batch"] or {}
         fallback = batch.get("fallback", "")
+        if job["decision"] == "query" and job.get("query_evidence") is not None:
+            checked = self.check("", {
+                "phase": "after_delivery", "decision": "query", "assistant": request["assistant"],
+                "text": request["text"], "transcript": request["transcript"], "sent_at_msk": request["sent_at_msk"],
+                "extracted_attachment": job["extracted"], "continuation": continuation,
+                "telegram_text": receipt["text"], "query_evidence": job["query_evidence"],
+            })
+            return "" if checked["verdict"] == "accept" else self.feedback(checked)
         verdict = self.check(job["rules"], {
             "phase": "after_delivery", "assistant": request["assistant"], "text": request["text"],
             "transcript": request["transcript"], "sent_at_msk": request["sent_at_msk"],

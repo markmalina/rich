@@ -115,7 +115,14 @@
     "bot/voice_check.py": "AGPL-3.0-only",
     "bot/test_voice_check.py": "AGPL-3.0-only",
     "bot/voice-sample.ogg": "CC-BY-SA-4.0",
-    "bot/voice-sample.ogg.license": "CC-BY-SA-4.0"
+    "bot/voice-sample.ogg.license": "CC-BY-SA-4.0",
+    "bot/diary_answers.py": "AGPL-3.0-only",
+    "bot/diary_query.py": "AGPL-3.0-only",
+    "bot/test_diary_answers.py": "AGPL-3.0-only",
+    "bot/test_diary_query.py": "AGPL-3.0-only",
+    "bot/test_diary_question_route.py": "AGPL-3.0-only",
+    "bot/test_manifest_question_flow.py": "AGPL-3.0-only",
+    "tracking/diary-question-prompt.md": "CC-BY-SA-4.0"
   },
   "license_texts": {
     "AGPL-3.0-only": "LICENSES/AGPL-3.0-only.txt",

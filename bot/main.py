@@ -17,7 +17,9 @@ import time
 from .ai_quota import AIQuota
 from .coaching import Coaching
 from .demo_checkout import DemoCheckout
-from .diary_review import DiaryAudits
+from .diary_answers import QuestionNeedsRevision, answer_question, plan_question
+from .diary_query import read_diary_evidence
+from .diary_review import DiaryAudits, DiaryReviewer
 from .event_write import EVENTS, INBOX, EventWrite, EventWrites, inbox_index, row_fingerprints, stored_events
 from .group_face import GroupFace
 from .group_telegram import UPDATE_TYPES, GroupTelegram
@@ -148,6 +150,7 @@ class Bot:
         self.provisioner = provisioner
         self.agent_name = "eRex"
         self.diary_reviewer = None
+        self.question_reviewer = None
         self.diary_audits = None
         self.diary_recovery = False
         self.groups = None
@@ -251,7 +254,7 @@ class Bot:
                 self.reconcile_events(offset)
                 if self.diary_audits is not None:
                     for update_id, phase, job in self.diary_audits.pending(offset):
-                        self.advance_diary_audit(update_id, phase, job)
+                        self.resume_diary_audit(update_id, phase, job)
                 if self.quiet_groups is not None:
                     self.quiet_groups.process(offset)
                 if self.operations is not None:
@@ -510,8 +513,43 @@ class Bot:
         participant.agent_name = self.agent_name
         participant.ai_quota = self.ai_quota
         participant.rules = self.bound_rules
+        self.configure_participant_questions(participant)
         try:
             participant.handle(update_id, message, received)
+        finally:
+            participant.db.close()
+
+    def configure_participant_questions(self, participant):
+        participant.question_reviewer = self.question_reviewer or self.diary_reviewer
+        if participant.question_reviewer is not None:
+            participant.diary_audits = self.diary_audits
+
+    def resume_diary_audit(self, update_id, phase, job):
+        # The poller's queue is shared. Only the original profile can reopen a
+        # pending question, with the same verified workbook and private state.
+        user = job.get("chat")
+        if job.get("question_base") and user == self.owner and (
+                self.sheets is None or self.sheets.spreadsheet_id != job["question_base"]):
+            self.diary_audits.save(update_id, "done", {})
+            return
+        if not job.get("question_base") or user == self.owner:
+            self.advance_diary_audit(update_id, phase, job)
+            return
+        try:
+            sheets = self.registered_sheet(user)
+        except ProviderError:
+            logging.warning("Дневник: ожидается повторное подтверждение доступа к личной БАЗЕ")
+            return
+        if sheets is None or sheets.spreadsheet_id != job["question_base"]:
+            self.diary_audits.save(update_id, "done", {})
+            return
+        participant = Bot(self.telegram, sheets, self.model, self.participant_directory(user), user,
+                          event_writes=self.event_writes, inbox_writes=self.inbox_writes,
+                          source_bot_id=self.source_bot_id)
+        try:
+            self.configure_participant_questions(participant)
+            participant.ai_quota = self.ai_quota
+            participant.advance_diary_audit(update_id, phase, job)
         finally:
             participant.db.close()
 
@@ -551,6 +589,7 @@ class Bot:
             bot.ai_quota = self.ai_quota
             bot.agent_name = self.agent_name
             bot.rules = self.rules
+            self.configure_participant_questions(bot)
             try:
                 files = bot.get("files")
                 existing = bool(files and files.get("ready"))
@@ -825,6 +864,9 @@ class Bot:
         idx = self.capture(origin, received, source, text, file_ref)
         if self.diary_audits is not None and (audit := self.diary_audits.get(update_id)):
             phase, job = audit
+            if job and (job["chat"] != chat or job.get("question_base", self.sheets.spreadsheet_id)
+                        != self.sheets.spreadsheet_id):
+                return
             if phase == "awaiting":
                 if pending := self.event_writes.find(chat, update_id):
                     self.answer_event(pending)
@@ -928,7 +970,7 @@ class Bot:
         try:
             candidate = self.review_diary_plan(update_id, job, image, idx)
         except ProviderError as error:
-            if self.diary_audits is not None:
+            if self.diary_reviewer is not None or job.get("question_base"):
                 self.fail_diary_audit(update_id, job, "проверка плана", str(error))
                 return
             if self.rules is not None and retryable(error):
@@ -938,7 +980,7 @@ class Bot:
             self.reply(update_id, chat, response, previous)
             return
         batch = candidate["batch"]
-        if self.diary_audits is not None:
+        if self.diary_reviewer is not None or candidate.get("question_base"):
             if batch:
                 self.diary_audits.save(update_id, "awaiting", candidate)
                 self.stage_diary_audit(update_id, candidate)
@@ -967,6 +1009,14 @@ class Bot:
                 break
             plan = self.model.plan(job["rules"], {**payload, "review_feedback": feedback} if feedback else payload,
                                    PLAN_SCHEMA, image)
+            continues = bool(previous and plan.get("continues"))
+            continues_query = continues and previous.get("kind") == "diary_query"
+            if ((plan["decision"] == "query" or continues_query) and (self.question_reviewer or self.diary_reviewer)
+                    and not job.get("decision")):
+                job["continues"] = continues
+                job["question_base"] = self.sheets.spreadsheet_id
+                job["extracted"] = plan.get("extracted")
+                return self.review_diary_question(job, feedback)
             extracted = plan["extracted"] if image and plan["extracted"] else payload["transcript"]
             batch, result, question, decision = self.prepare_plan(
                 update_id, job["chat"], plan, job["input_origin"], received, sent, payload["text"],
@@ -990,6 +1040,71 @@ class Bot:
                     "continues": plan["continues"], "extracted": plan.get("extracted"), "query_result": query_result}
         raise ProviderError("Дневник", "план не одобрен. " + feedback if feedback else "проверка плана недоступна")
 
+    def question_model_call(self):
+        if self.allow_model():
+            raise ProviderError("Дневник", "проверка вопроса сейчас недоступна")
+
+    def read_question_evidence(self, job, selection):
+        if self.sheets is None or self.sheets.spreadsheet_id != job["question_base"] or job["chat"] != self.owner:
+            raise ProviderError("Дневник", "не подтверждена исходная личная БАЗА")
+        return read_diary_evidence(
+            self.sheets, sources=selection["sources"], start_date=selection.get("start_date"),
+            end_date=selection.get("end_date"), focus_terms=selection.get("focus_terms", ()),
+            exclude_origin=job["input_origin"])
+
+
+    def review_diary_question(self, job, feedback=""):
+        # Once classified, retries may change the scope or wording, never the
+        # operation. The only Google operations on this branch read evidence.
+        reviewer = self.question_reviewer or self.diary_reviewer
+        previous = job["request"].get("previous_question")
+        continues = bool(previous and job.get("continues"))
+        request = dict(job["request"], extracted_attachment=job.get("extracted"),
+                       previous_question=previous if continues else None)
+        for _ in range(DIARY_REVIEW_ATTEMPTS):
+            self.question_model_call()
+            scoped = {**request, "review_feedback": feedback} if feedback else request
+            try:
+                selection = plan_question(self.model, scoped, job["rules"])
+                evidence = self.read_question_evidence(job, selection)
+                self.question_model_call()
+                draft, clarification = answer_question(self.model, request, selection, evidence, job["rules"], feedback)
+            except QuestionNeedsRevision as error:
+                feedback = str(error.status)[:1000]
+                continue
+            self.question_model_call()
+            draft, feedback = reviewer.review(
+                request, {"continues": continues, "extracted": job.get("extracted")}, "query", None, draft,
+                job["actions"], job["rules"], query_evidence=evidence)
+            if not feedback:
+                pending = previous.get("resume") if previous and previous.get("kind") == "diary_query" else previous
+                if clarification:
+                    source = [previous["text"], previous["question"]] if continues else []
+                    source.extend([request["text"], request["transcript"], job.get("extracted")])
+                    pending = {"kind": "diary_query", "origin": job["input_origin"], "received": job["received"],
+                               "sent": request["sent_at_msk"], "text": "\n".join(filter(None, source))[-6000:],
+                               "question": clarification, "resume": pending}
+                return {**job, "draft": draft, "decision": "query", "batch": None, "continues": continues,
+                        "question": pending, "query_selection": selection}
+        raise ProviderError("Дневник", "ответ по БАЗЕ не одобрен. " + feedback)
+
+    def verify_question_reply(self, update_id, job):
+        receipt = job["receipt"]
+        evidence = self.read_question_evidence(job, job["query_selection"])
+        self.question_model_call()
+        reviewer = self.question_reviewer or self.diary_reviewer
+        feedback = reviewer.delivery({**job, "query_evidence": evidence}, [], receipt)
+        if receipt["text"] != job["expected"]:
+            feedback += " Telegram вернул другой текст."
+        if not feedback:
+            self.finish_diary_audit(update_id, job)
+        elif job["correction"]:
+            self.fail_diary_audit(update_id, job, "повторная проверка ответа", feedback.strip())
+        else:
+            revised = self.review_diary_question({**job, "correction": True}, feedback.strip())
+            self.diary_audits.save(update_id, "ready", revised)
+            self.deliver_diary_reply(update_id, revised)
+
     def stage_diary_audit(self, update_id, job):
         batch = EventWrite(**job["batch"])
         if self.event_writes.stage(batch):
@@ -1011,6 +1126,9 @@ class Bot:
             return
         stage = "проверка отправленного ответа" if phase == "sent" else "исправление записи"
         try:
+            if job.get("question_base"):
+                self.verify_question_reply(update_id, job)
+                return
             actual = stored_events(self.sheets, job["origin"])
             if phase == "repair":
                 self.apply_diary_repair(update_id, job, actual)
@@ -1065,6 +1183,14 @@ class Bot:
         if job["correction"]:
             self.fail_diary_audit(update_id, job, "повторная проверка ответа", feedback.strip())
             return
+        if job["decision"] == "query" and not job["batch"]:
+            # An answer already sent by an older release can await criticism
+            # after an upgrade. It must not be reclassified as a write.
+            revised = self.review_diary_question(
+                {**job, "correction": True, "question_base": self.sheets.spreadsheet_id}, feedback.strip())
+            self.diary_audits.save(update_id, "ready", revised)
+            self.deliver_diary_reply(update_id, revised)
+            return
         image = None
         if job["image"]:
             suffix, mime = job["image"]
@@ -1101,6 +1227,8 @@ class Bot:
     def fail_diary_audit(self, update_id, job, stage, reason):
         logging.warning("Дневник: требуется разработчик, этап=%s, входящее=%s", stage, update_id)
         info = {"stage": stage, "reason": reason, "chat": job["chat"], "origin": job["origin"]}
+        if job.get("question_base"):
+            info["question_base"] = job["question_base"]
         self.diary_audits.save(update_id, "alert", info)
         self.deliver_diary_alert(update_id, info)
 
@@ -1109,6 +1237,9 @@ class Bot:
         text = ("Марк, нужна проверка разработчика. Не смогла подтвердить обработку сообщения.\n"
                 f"Этап: {job['stage']}. {job['reason']}\n"
                 f"Исходник в БАЗЕ: {job['origin']}. Проверка: {update_id}.")
+        if job.get("question_base"):
+            text = (f"Не смогла подтвердить ответ по твоей БАЗЕ. Этап: {job['stage']}. "
+                    f"Нужна проверка разработчика. Номер обращения: {update_id}.")
         try:
             self.telegram.message(self.owner, text)
         except TelegramFloodWait:
@@ -1398,6 +1529,11 @@ def run_worker():
             bot.original_archive = Path(archive)
         if account["username"].casefold() in KATRIN_USERNAMES:
             bot.agent_name = "Катрин"
+            if model is not None:
+                critic = Model(session, os.environ["OPENAI_API_KEY"], "gpt-5.4-nano", "gpt-transcribe", "ru")
+                instructions = (ROOT / "tracking" / "diary-review-prompt.md").read_text(encoding="utf-8")
+                bot.question_reviewer = DiaryReviewer(critic, instructions)
+                bot.diary_audits = DiaryAudits(bot.db)
         if "TRACKER_RICH_RULES_REF" in os.environ:
             bot.rules = RichRules(session, os.environ["TRACKER_RICH_RULES_REF"])
         if raw_bindings := os.environ.get("TRACKER_BOUND_BASES"):

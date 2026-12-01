@@ -18,6 +18,10 @@ function fixture(bound, readValues = [['verified']], titles = ['Входящие
       calls.push(['read', ...args]);
       return {values: Array.isArray(readValues) ? readValues : readValues[args[1]]};
     },
+    batchGet(book, options) {
+      calls.push(['batchGet', book, options]);
+      return {valueRanges: options.ranges.map(range => ({values: readValues[range] || []}))};
+    },
     append(...args) {
       calls.push(['append', ...args]);
       return {updates: {updatedRows: 1}};
@@ -147,4 +151,26 @@ test('repairs only the witnessed private source atomically and preserves unrelat
   const remove = {...request, rows: {...request.rows, before: after, after: []}};
   assert.deepEqual(post(remove), {updated_rows: 0});
   assert.equal(calls.filter(call => call[0] === 'batch').length, 2);
+});
+
+test('private diary operations limit the workbook, fields and source names', () => {
+  const values = {
+    "'Входящие'!A2:D": [['first', 45001, 'test', 'hello'], ['second']],
+    "'Входящие'!F2:F": [[], ['transcript']],
+    "'Входящие'!A2:A": [['first'], ['second']],
+    "'Входящие'!G2:H": [['|first-e1|']],
+    "'Правило'!A1:D": [['one rule']],
+  };
+  const {post, calls} = fixture(undefined, values, ['Правило']);
+  const operation = 'owner_diary_read';
+  assert.deepEqual(post({operation, range: 'manifest'}), {sheet: 'Правило', values: [['one rule']]});
+  assert.deepEqual(post({operation, range: 'inbox'}), {sheet: 'Входящие', values: [
+    ['first', 45001, 'test', 'hello'], ['second', '', '', '', 'transcript'],
+  ]});
+  assert.deepEqual(post({operation, range: 'time_basis'}), {sheet: 'Входящие', values: [
+    ['first', '|first-e1|'], ['second'],
+  ]});
+  assert.deepEqual(post({operation, range: "'Faces'!A2:Z"}), {error: 'unsupported operation'});
+  assert.deepEqual(post({operation, range: 'inbox', spreadsheet_id: 'another'}), {error: 'denied'});
+  assert.equal(calls.length, 3);
 });

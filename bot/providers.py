@@ -171,6 +171,34 @@ class Sheets:
         return request(self.session, "Google Sheets", "GET", url,
                        params={"valueRenderOption": "UNFORMATTED_VALUE"}, timeout=30).json().get("values", [])
 
+    def owner_diary_rows(self, source):
+        if source == "manifest":
+            url = self.url.removesuffix("/values")
+            metadata = request(self.session, "Google Sheets", "GET", url,
+                               params={"fields": "sheets(properties(title))"}, timeout=30).json()
+            titles = {sheet["properties"]["title"] for sheet in metadata["sheets"]}
+            for title in ("Манифест", "Правило"):
+                if title in titles:
+                    return title, self.read(f"'{title}'!A1:D")
+            raise ProviderError("Google Sheets", "manifest sheet missing")
+        if source == "actions":
+            return "Действия", self.read("'Действия'!A2:I")
+        columns = {"inbox": ("A2:D", "F2:F"), "time_basis": ("A2:A", "G2:H")}[source]
+        ranges = [f"'Входящие'!{col}" for col in columns]
+        data = request(self.session, "Google Sheets", "GET", self.url + ":batchGet",
+                       params={"ranges": ranges, "valueRenderOption": "UNFORMATTED_VALUE"},
+                       timeout=30).json().get("valueRanges", [])
+        if len(data) != 2 or any(not isinstance(part, dict) for part in data):
+            raise ProviderError("Google Sheets", "incomplete diary response")
+        left, right = (part.get("values", []) for part in data)
+        width = 4 if source == "inbox" else 1
+        rows = []
+        for i in range(max(len(left), len(right))):
+            first = left[i] if i < len(left) else []
+            second = right[i] if i < len(right) else []
+            rows.append(first + [""] * (width - len(first)) + second)
+        return "Входящие", rows
+
     def append(self, area, rows):
         url = f"{self.url}/{quote(area, safe='')}:append"
         response = request(self.session, "Google Sheets", "POST", url,
@@ -242,6 +270,17 @@ class ScriptSheets:
         if not isinstance(values, list) or any(not isinstance(row, list) for row in values):
             raise ProviderError("Apps Script", "invalid values")
         return values
+
+    def owner_diary_rows(self, source):
+        if source not in {"manifest", "actions", "inbox", "time_basis"}:
+            raise ValueError("unknown diary source")
+        result = self.call("owner_diary_read", source)
+        values, title = result.get("values"), result.get("sheet")
+        allowed = {"manifest": {"Манифест", "Правило"}, "actions": {"Действия"},
+                   "inbox": {"Входящие"}, "time_basis": {"Входящие"}}[source]
+        if title not in allowed or not isinstance(values, list) or any(not isinstance(row, list) for row in values):
+            raise ProviderError("Apps Script", "invalid diary response")
+        return title, values
 
     def append(self, area, rows):
         count = self.call("append", area, rows).get("updated_rows")
