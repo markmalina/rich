@@ -40,3 +40,13 @@ class ScriptSheetsTest(unittest.TestCase):
         request.return_value = Mock(status_code=200, json=Mock(return_value={"error": "denied"}))
         with self.assertRaisesRegex(ProviderError, "operation rejected"):
             self.sheets.append("'События'!A:O", [[]])
+
+    @patch("bot.providers.request")
+    def test_reports_the_redirect_failure_phase_without_its_url(self, request):
+        redirect = "https://script.googleusercontent.com/macros/echo?user_content_key=test"
+        request.side_effect = [Mock(status_code=302, headers={"Location": redirect}),
+                               ProviderError("Apps Script", "connection", transport="ReadTimeout")]
+        with self.assertRaises(ProviderError) as failure:
+            self.sheets.read("'Входящие'!A1:H1")
+        self.assertEqual(failure.exception.status, "connection")
+        self.assertEqual(str(failure.exception), "Apps Script: read/redirect: ReadTimeout")
