@@ -240,8 +240,11 @@ class Telegram:
                 if self._revoked:
                     raise TelegramAccessRevoked()
 
-    def message(self, chat_id, text):
-        return self.api("sendMessage", {"chat_id": chat_id, "text": text[:3900]})
+    def message(self, chat_id, text, *, reply_to_message_id=None):
+        body = {"chat_id": chat_id, "text": text[:3900]}
+        if reply_to_message_id is not None:
+            body["reply_parameters"] = {"message_id": reply_to_message_id}
+        return self.api("sendMessage", body)
 
     def media(self, file_id, known_size):
         if known_size and known_size > MAX_MEDIA:

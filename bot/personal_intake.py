@@ -30,7 +30,7 @@ class PersonalIntake:
         self.ready_through = -1
         self.failure = None
         self.waiting = OrderedDict()
-        # A replay source lives until its first handoff. SQLite contains only the restart marker.
+        # A replay source lives until completion, including safe in-process retries. SQLite contains only the restart marker.
         self.replay_sources = {}
         self.editing = None
         self.editor = Thread(target=self._refresh_waiting, name="personal-queue-progress", daemon=True)
@@ -67,6 +67,8 @@ class PersonalIntake:
 
     def complete(self, db, update_id):
         # Called inside the same transaction that removes the processing receipt.
+        with self.condition:
+            self.replay_sources.pop(update_id, None)
         db.execute("DELETE FROM personal_intake WHERE id=?", (update_id,))
         self._sync_worker_offset(db)
 
@@ -213,4 +215,4 @@ class PersonalIntake:
             self.condition.wait_for(lambda: self.editing != update_id)
             if self.failure is not None:
                 raise self.failure
-            return [self.replay_sources.pop(update_id, update)]
+            return [self.replay_sources.get(update_id, update)]
