@@ -33,7 +33,10 @@ from .pilot_check import (
     BOT_USERNAME, GOOGLE_EMAIL, PILOT_CONFIG_REQUIRED, SCRIPT_SETTINGS, legacy_google_settings, report_config,
     verify_telegram,
 )
-from .providers import Model, ProviderError, RecipientUnavailable, ScriptSheets, Sheets, Telegram, TelegramAccessRevoked
+from .providers import (
+    Model, ProviderError, RecipientUnavailable, ScriptSheets, Sheets, Telegram,
+    TelegramAccessRevoked, TelegramPollConflict,
+)
 from .practices import PracticeBook, practice_private_group_message
 from .quiet_groups import QuietGroups, configured_tracking_groups
 from .rich_rules import LOCAL_RULES, RichRules
@@ -268,7 +271,7 @@ class Bot:
                     with self.db:
                         self.db.execute("INSERT OR REPLACE INTO state VALUES ('offset', ?)", (str(update_id + 1),))
                         self.db.execute("DELETE FROM receipts WHERE id = ?", (update_id,))
-            except TelegramAccessRevoked:
+            except (TelegramAccessRevoked, TelegramPollConflict):
                 raise
             except ProviderError as error:
                 logging.warning("%s", error)
@@ -1010,6 +1013,9 @@ def main():
         run_worker()
     except TelegramAccessRevoked:
         logging.warning("Telegram: polling paused after authorization was rejected")
+        Event().wait()
+    except TelegramPollConflict:
+        logging.warning("Telegram: polling paused after a competing receiver was detected")
         Event().wait()
 
 
