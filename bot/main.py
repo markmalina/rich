@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 
 import datetime as dt
+from dataclasses import replace
 from hashlib import sha256
 import json
 import logging
@@ -144,6 +145,7 @@ class Bot:
         self.original_archive = original_archive
         self.provisioner = provisioner
         self.agent_name = "eRex"
+        self.diary_reviewer = None
         self.diary_recovery = False
         self.groups = None
         self.quiet_groups = None
@@ -752,14 +754,22 @@ class Bot:
             self.reply(update_id, chat, str(error), self.get("question"))
 
     def stage_records(self, update_id, chat, events, origin, received, actions, previous, *, rules_revision=None):
+        batch = self.record_batch(update_id, chat, events, origin, received, actions, previous, rules_revision)
+        self.stage_batch(batch)
+
+    def record_batch(self, update_id, chat, events, origin, received, actions, previous, rules_revision):
         weights = self.sheets.read("'Действия'!I2")
         rows, fallback = ledger_rows(events, origin, received, actions, weights[0][0] if weights else None)
-        batch = EventWrite(chat, origin, update_id, self.sheets.spreadsheet_id, rows, fallback, previous,
-                           rules_revision=rules_revision)
+        if not rows:
+            raise Clarification("Уточни, какой факт нужно учесть.")
+        return EventWrite(chat, origin, update_id, self.sheets.spreadsheet_id, rows, fallback, previous,
+                          rules_revision=rules_revision)
+
+    def stage_batch(self, batch):
         if self.event_writes.stage(batch):
             self.answer_event(batch)
         else:
-            self.reply(update_id, chat, EVENT_UNCONFIRMED, previous)
+            self.reply(batch.update_id, batch.user, EVENT_UNCONFIRMED, batch.question)
 
     def allow_model(self):
         if self.model is None:
@@ -889,25 +899,52 @@ class Bot:
             instructions += "\n\nЛичные правила этой БАЗЫ (применять в рамках поддерживаемой схемы):\n" + "\n".join(
                 " ".join(str(value) for value in row if value != "") for row in local_rules
             )
-        try:
-            plan = self.model.plan(instructions, {
-                "channel": "private", "assistant": self.agent_name,
-                "received_at_msk": received.isoformat(), "sent_at_msk": sent.isoformat(),
-                "text": text, "transcript": extracted, "has_image": bool(image),
-                "actions": [[key, *value[1:3]] for key, value in actions.items()],
-                "previous_question": previous,
-            }, PLAN_SCHEMA, image)
-        except ProviderError as error:
-            if self.rules is not None and retryable(error):
-                raise InboxPending() from None
-            response = ("Входящее сохранено. Уточни текстом, что нужно записать или найти."
-                        if error.status == "no plan" else MODEL_UNAVAILABLE)
-            self.reply(update_id, chat, response, previous)
+        payload = {
+            "channel": "private", "assistant": self.agent_name,
+            "received_at_msk": received.isoformat(), "sent_at_msk": sent.isoformat(),
+            "text": text, "transcript": extracted, "has_image": bool(image),
+            "actions": [[key, *value[1:3]] for key, value in actions.items()],
+            "previous_question": previous,
+        }
+        unresolved = "Сохранила исходное сообщение. Запись в Дневник пока не подтверждена: сверка не завершилась."
+        attempts = 2 if self.diary_reviewer else 1
+        for attempt in range(attempts):
+            try:
+                plan = self.model.plan(instructions, payload, PLAN_SCHEMA, image)
+            except ProviderError as error:
+                if self.rules is not None and retryable(error) and not attempt:
+                    raise InboxPending() from None
+                response = ("Входящее сохранено. Уточни текстом, что нужно записать или найти."
+                            if error.status == "no plan" else MODEL_UNAVAILABLE)
+                self.reply(update_id, chat, unresolved if self.diary_reviewer else response, previous)
+                return
+            extracted_text = plan["extracted"] if image and plan["extracted"] else extracted
+            batch, result, question, decision = self.prepare_plan(
+                update_id, chat, plan, origin, received, sent, text, extracted_text, actions, previous, revision
+            )
+            if self.diary_reviewer:
+                if self.allow_model():
+                    break
+                try:
+                    result, feedback = self.diary_reviewer.review(payload, plan, decision, batch, result, actions)
+                except ProviderError as error:
+                    logging.warning("Сверка ответа Дневника: %s", error)
+                    break
+                if feedback:
+                    if not attempt and not self.allow_model():
+                        payload = {**payload, "review_feedback": feedback}
+                        continue
+                    break
+            if image and extracted_text:
+                self.sheets.update(f"'{INBOX}'!F{idx}", [[extracted_text]])
+            if batch:
+                self.stage_batch(replace(batch, confirmation=result) if self.diary_reviewer else batch)
+            else:
+                self.reply(update_id, chat, result, question)
             return
-        if image and plan["extracted"]:
-            extracted = plan["extracted"]
-            self.sheets.update(f"'{INBOX}'!F{idx}", [[extracted]])
+        self.reply(update_id, chat, unresolved, previous)
 
+    def prepare_plan(self, update_id, chat, plan, origin, received, sent, text, extracted, actions, previous, revision):
         parent = previous if previous and plan["continues"] else None
         event_source = parent["origin"] if parent else origin
         event_received = dt.datetime.fromisoformat(parent["received"]) if parent else received
@@ -918,12 +955,14 @@ class Bot:
             "question": plan["message"],
         }
         keep_question = previous if not parent else None
+        decision = plan["decision"]
+        batch = None
         try:
-            match plan["decision"]:
+            match decision:
                 case "record":
-                    self.stage_records(update_id, chat, plan["events"], event_source, event_received, actions,
-                                       keep_question, rules_revision=revision)
-                    return
+                    batch = self.record_batch(update_id, chat, plan["events"], event_source, event_received,
+                                              actions, keep_question, revision)
+                    result = self.diary_confirmation(batch.rows) if self.diary_reviewer else ""
                 case "query":
                     result = summarize_query(self.sheets.read(f"'{EVENTS}'!A2:O"), actions, plan["query"], sent.date())
                 case "clarify":
@@ -932,9 +971,8 @@ class Bot:
                     result = "Входящее сохранено. Для записи в «События» опиши, что уже произошло."
         except Clarification as error:
             context["question"] = str(error)
-            self.reply(update_id, chat, str(error), context)
-        else:
-            self.reply(update_id, chat, result, keep_question)
+            return None, str(error), context, "clarify"
+        return batch, result, keep_question, decision
 
     @staticmethod
     def event_confirmation(rows):
@@ -1009,7 +1047,7 @@ class Bot:
         if result == "verified":
             if self.diary_recovery:
                 self.event_writes.record_verified(batch, int(time.time()))
-                text = self.diary_confirmation(batch.rows, recovered=bool(incident))
+                text = self.verified_diary_reply(batch, recovered=bool(incident))
             else:
                 text = self.event_confirmation(batch.rows)
         elif result == "existing":
@@ -1020,6 +1058,11 @@ class Bot:
             status = " Повторю проверку автоматически." if state == "queued" else " Зафиксировала сбой для проверки."
             text = "Сохранила сообщение. Запись в Дневник пока не подтверждена." + context + status
         self.reply(batch.update_id, batch.user, text, batch.question, settled_origin=batch.origin if result else None)
+
+    def verified_diary_reply(self, batch, *, recovered):
+        if batch.confirmation:
+            return ("Проверила запись после сбоя.\n" if recovered else "") + batch.confirmation
+        return self.diary_confirmation(batch.rows, recovered=recovered)
 
     def reconcile_events(self, offset):
         now = int(time.time())
@@ -1047,7 +1090,7 @@ class Bot:
             text = self.event_confirmation(batch.rows) if result == "verified" else EVENT_EXISTS
             if self.diary_recovery and result == "verified":
                 self.event_writes.record_verified(batch, now)
-                text = self.diary_confirmation(batch.rows, recovered=True)
+                text = self.verified_diary_reply(batch, recovered=True)
             try:
                 self.telegram.message(batch.user, text)
             except TelegramAccessRevoked:
