@@ -278,15 +278,50 @@ class ProgressCard:
         except (TelegramAccessRevoked, TelegramPollConflict) as error:
             self._route_error = error
 
-    def _close(self, text):
-        if self.closed:
-            return
-        self.closed = True
+    def _stop_refresh(self):
         self._stop.set()
         if self._worker is not None:
             self._worker.join()
         if self._route_error is not None:
             raise self._route_error
+
+    def _mark_finished(self):
+        try:
+            with self.progress._db() as db:
+                db.execute("UPDATE live_progress SET finished=1 WHERE chat_id=? AND update_id=?",
+                           (self.chat_id, self.update_id))
+        except sqlite3.Error:
+            logging.warning("Progress completion storage unavailable")
+
+    def finish_rich(self, rich_message):
+        if self.closed or not self.message_id:
+            return None
+        self._stop_refresh()
+        try:
+            result = self.progress.telegram.api("editMessageText", {
+                "chat_id": self.chat_id, "message_id": self.message_id, "rich_message": rich_message,
+            }, progress_message=True)
+        except (TelegramAccessRevoked, TelegramPollConflict, TelegramFloodWait):
+            raise
+        except ProviderError as error:
+            if error.provider == "Telegram" and error.status in {400, 404}:
+                return None
+            # The edit may have applied before a lost response. Prevent later
+            # status edits from overwriting the user's possibly delivered table.
+            self.closed = True
+            self._mark_finished()
+            raise
+        self.closed = True
+        self._mark_finished()
+        if not isinstance(result, dict) or result.get("message_id") != self.message_id:
+            raise ProviderError("Telegram", "rich edit receipt not confirmed")
+        return result
+
+    def _close(self, text):
+        if self.closed:
+            return
+        self.closed = True
+        self._stop_refresh()
         if self.message_id:
             with self.progress._session() as session:
                 session.max_redirects = 0
@@ -298,12 +333,7 @@ class ProgressCard:
                 if self._failures == 1:
                     self._edit(session, text, wait=True)
         if text == FINISHED:
-            try:
-                with self.progress._db() as db:
-                    db.execute("UPDATE live_progress SET finished=1 WHERE chat_id=? AND update_id=?",
-                               (self.chat_id, self.update_id))
-            except sqlite3.Error:
-                logging.warning("Progress completion storage unavailable")
+            self._mark_finished()
 
     def finish(self):
         self._close(FINISHED)

@@ -45,6 +45,7 @@ from .providers import (
 )
 from .practices import PracticeBook, practice_private_group_message
 from .quiet_groups import QuietGroups, configured_tracking_groups
+from .receipt_table import RECEIPT_PLAN_SCHEMA, plain_receipt, read_rich_receipt, rich_blocks, table_for_receipt
 from .rich_rules import LOCAL_RULES, TELEGRAM_PROMPT_FILES, RichRules, read_manifest_range
 from .rx_acceptance import Acceptance, serve_operator
 from .sales import Sales
@@ -1250,13 +1251,14 @@ class Bot:
         received = dt.datetime.fromisoformat(job["received"])
         sent = dt.datetime.fromisoformat(payload["sent_at_msk"])
         attempts = DIARY_REVIEW_ATTEMPTS if self.diary_reviewer else 1
+        schema = RECEIPT_PLAN_SCHEMA if image and self.diary_reviewer else PLAN_SCHEMA
         for attempt in range(attempts):
             if (attempt or feedback) and self.allow_model():
                 break
             if image and not attempt and not feedback:
                 self.progress_stage(update_id, job["chat"], "Разбираю изображение")
             plan = self.model.plan(job["rules"], {**payload, "review_feedback": feedback} if feedback else payload,
-                                   PLAN_SCHEMA, image)
+                                   schema, image)
             continues = bool(previous and plan.get("continues"))
             continues_query = continues and previous.get("kind") == "diary_query"
             if ((plan["decision"] == "query" or continues_query) and (self.question_reviewer or self.diary_reviewer)
@@ -1271,6 +1273,7 @@ class Bot:
                 extracted, job["actions"], previous, job["revision"],
             )
             query_result = result if decision == "query" else ""
+            receipt_table = table_for_receipt(plan, decision, batch) if image else None
             label = "Исправленный черновик" if feedback else "Черновик"
             if batch:
                 detail = self.diary_record_preview(batch)
@@ -1284,7 +1287,7 @@ class Bot:
                     break
                 self.progress_stage(update_id, job["chat"], "Проверяю черновик")
                 result, feedback = self.diary_reviewer.review(
-                    payload, plan, decision, batch, result, job["actions"], job["rules"], image=image,
+                    payload, plan, decision, batch, result, job["actions"], job["rules"], image=image, receipt_table=receipt_table,
                     on_revision=lambda detail: self.progress_stage(update_id, job["chat"], "Замечание к черновику", detail),
                 )
                 if feedback:
@@ -1295,7 +1298,8 @@ class Bot:
                 self.sheets.update(f"'{INBOX}'!F{inbox_row}", [[extracted]])
             return {**job, "origin": batch.origin if batch else job["origin"], "batch": asdict(batch) if batch else None,
                     "draft": result, "question": question, "decision": decision,
-                    "continues": plan["continues"], "extracted": plan.get("extracted"), "query_result": query_result}
+                    "continues": plan["continues"], "extracted": plan.get("extracted"), "query_result": query_result,
+                    "receipt_table": receipt_table}
         raise ProviderError("Дневник", "план не одобрен. " + feedback if feedback else "проверка плана недоступна")
 
     def question_model_call(self):
@@ -1429,9 +1433,10 @@ class Bot:
         prefix = ("Уточняю предыдущий ответ.\n" if job["correction"]
                   else "Проверила запись после сбоя.\n" if job.get("recovered") else "")
         expected = prefix + job["draft"]
+        table = job.get("receipt_table")
         self.diary_audits.save(update_id, "sending", job)
         try:
-            receipt = self.telegram.message(job["chat"], expected)
+            receipt, expected, rich = self.send_diary_reply(update_id, job["chat"], expected, table)
         except TelegramAccessRevoked:
             raise
         except TelegramFloodWait:
@@ -1442,14 +1447,39 @@ class Bot:
             return
         chat = receipt.get("chat") if isinstance(receipt, dict) else None
         if (not isinstance(chat, dict) or chat.get("id") != job["chat"]
-                or type(receipt.get("message_id")) is not int or receipt["message_id"] <= 0
-                or not isinstance(receipt.get("text"), str)):
+                or type(receipt.get("message_id")) is not int or receipt["message_id"] <= 0):
             self.fail_diary_audit(update_id, job, "доставка", "Telegram не вернул квитанцию личного сообщения.")
             return
-        job = {**job, "receipt": {"message_id": receipt["message_id"], "text": receipt["text"]}, "expected": expected}
+        text, sent_table = read_rich_receipt(receipt) if rich else (receipt.get("text"), None)
+        if not isinstance(text, str):
+            self.fail_diary_audit(update_id, job, "доставка", "Telegram не вернул текст личного сообщения.")
+            return
+        job = {**job, "receipt": {"message_id": receipt["message_id"], "text": text, "table": sent_table},
+               "expected": expected}
         self.diary_audits.save(update_id, "sent", job)
         self.put("question", job["question"])
         self.advance_diary_audit(update_id, "sent", job)
+
+    def send_diary_reply(self, update_id, chat, text, table):
+        if table:
+            rich_message = {"blocks": rich_blocks(text, table), "skip_entity_detection": True}
+            active = self._active_progress
+            if active and active[:2] == (update_id, chat):
+                edited = active[2].finish_rich(rich_message)
+                if edited is not None:
+                    return edited, text, True
+            try:
+                receipt = self.telegram.api("sendRichMessage", {"chat_id": chat, "rich_message": rich_message})
+                return receipt, text, True
+            except ProviderError as error:
+                # A definite rejection allows a plain-text alternative. A
+                # timeout or server error may already have delivered the table.
+                if error.provider != "Telegram" or error.status not in {400, 404}:
+                    raise
+                text = plain_receipt(text, table)
+                if len(text.encode("utf-16-le")) // 2 > 3900:
+                    raise
+        return self.telegram.message(chat, text), text, False
 
     def audit_diary_reply(self, update_id, job, actual):
         if self.allow_model():
@@ -1468,6 +1498,8 @@ class Bot:
             feedback += " Прочитанные строки отличаются от одобренных."
         if receipt["text"] != job["expected"]:
             feedback += " Telegram вернул текст, отличный от отправленного."
+        if receipt.get("table") is not None and receipt["table"] != job.get("receipt_table"):
+            feedback += " Таблица в квитанции Telegram отличается от одобренных позиций чека."
         if not feedback:
             self.finish_diary_audit(update_id, job)
             return

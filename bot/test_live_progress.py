@@ -43,7 +43,11 @@ class LiveDiaryTest(unittest.TestCase):
                 self.assertEqual(name, "editMessageText")
                 result = self.messages[json["message_id"]]
                 self.assertEqual(result["chat"]["id"], json["chat_id"])
-                result["text"] = json["text"]
+                if "rich_message" in json:
+                    result.pop("text", None)
+                    result["rich_message"] = json["rich_message"]
+                else:
+                    result["text"] = json["text"]
             return Mock(ok=True, status_code=200, json=Mock(return_value={"ok": True, "result": result}))
 
         def session():
@@ -142,6 +146,29 @@ class LiveDiaryTest(unittest.TestCase):
         delivered = list(self.visible())
         self.process(voice)
         self.assertEqual(self.visible(), delivered)
+
+    def test_receipt_table_replaces_the_existing_progress_message(self):
+        image = b"\xff\xd8\xffsynthetic receipt"
+        update = self.update(photo=[{"file_id": "test-photo", "file_size": len(image)}])
+        final = "Записала покупку."
+        self.model.plan.return_value = {
+            **plan("record", extracted="Хлеб 420 RUB", events=[
+                event("purchase", amount=420, currency="RUB", resource="Продукты"),
+            ]),
+            "receipt_items": [{"name": "Хлеб", "quantity": "1 шт.", "unit_price": "420", "amount": "420"}],
+        }
+        self.critic.plan.return_value = {"verdict": "accept", "feedback": "", "reply": final}
+        with patch.object(self.telegram, "media", return_value=image):
+            self.process(update)
+
+        messages = list(self.messages.values())
+        self.assertEqual(len(messages), 1)
+        self.assertEqual(self.visible()[-1][0], "editMessageText")
+        self.assertEqual(self.visible()[-1][1]["message_id"], messages[0]["message_id"])
+        self.assertEqual(messages[0]["rich_message"]["blocks"][1]["cells"][1][0]["text"], "Хлеб")
+        self.assertEqual(self.critic.plan.call_args.args[1]["telegram_receipt_table"][1][0], "Хлеб")
+        self.assertEqual(self.bot.diary_audits.get(41), ("done", {}))
+        self.assertIsNone(self.bot.live_progress.pending(7, 41))
 
     def test_receipt_photo_uses_one_card_and_original_in_both_reviews(self):
         image = b"\xff\xd8\xffsynthetic receipt"

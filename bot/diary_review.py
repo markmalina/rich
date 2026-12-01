@@ -100,7 +100,8 @@ class DiaryReviewer:
             })
         return details
 
-    def review(self, request, plan, decision, batch, draft, actions, rules="", *, query_evidence=None, image=None, on_revision=None):
+    def review(self, request, plan, decision, batch, draft, actions, rules="", *, query_evidence=None, image=None,
+               receipt_table=None, on_revision=None):
         previous = request.get("previous_question")
         continuation = ({"text": previous["text"], "question": previous["question"]}
                         if previous and plan["continues"] else None)
@@ -121,6 +122,7 @@ class DiaryReviewer:
         candidate = self.check(rules, {
             **source, "phase": "before_write", "decision": decision, "proposed_reply": draft,
             "planned_rows": self.describe(batch.rows, actions, batch.fallback) if batch else [],
+            "proposed_receipt_table": receipt_table,
         }, image=image)
         reply = candidate["reply"].strip()
         if candidate["verdict"] == "accept" and 0 < len(reply) <= 3600:
@@ -150,6 +152,7 @@ class DiaryReviewer:
             "extracted_attachment": job["extracted"], "continuation": continuation,
             "decision": job["decision"], "approved_reply": job["draft"], "query_result": job.get("query_result", ""),
             "telegram_text": receipt["text"],
+            "approved_receipt_table": job.get("receipt_table"), "telegram_receipt_table": receipt.get("table"),
             "planned_rows": self.describe(batch.get("rows", []), job["actions"], fallback),
             "stored_rows": self.describe(actual, job["actions"], fallback), "has_image": bool(image),
         }, image=image)

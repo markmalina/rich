@@ -135,7 +135,7 @@ class Telegram:
         options = {"data": body, **kwargs} if "files" in kwargs else {"json": body}
         if timeout is None:
             timeout = 1.5 if method == "sendChatAction" else 45
-        delivery = method in {"sendMessage", "sendVoice", "sendDocument"} and type(chat) is int and chat > 0
+        delivery = method in {"sendMessage", "sendRichMessage", "sendVoice", "sendDocument"} and type(chat) is int and chat > 0
         progress_edit = progress_message and method == "editMessageText"
         try:
             response = self._request("Telegram", "POST", f"{self.base}/bot{self.token}/{method}",

@@ -10,6 +10,7 @@ from unittest.mock import Mock, patch
 from .diary_review import DiaryAudits, DiaryReviewer, public_quantity_issue
 from .main import Bot, MEDIA_RECEIVED
 from .providers import ProviderError
+from .receipt_table import HEADERS, RECEIPT_PLAN_SCHEMA
 from .test_tracker import FakeGoogle, NOW, event
 
 
@@ -306,3 +307,91 @@ class DiaryReviewTest(unittest.TestCase):
         self.assertEqual(self.telegram.message.call_count, 1)
         self.assertEqual(self.critic.plan.call_args.args[1]["attachment"], "text")
         self.assertIn("ответ на сообщение", self.telegram.message.call_args.args[1])
+
+
+    def receipt_items_plan(self):
+        return {"decision": "record", "continues": False, "extracted": "Хлеб, молоко, итого 420 RUB", "message": "",
+                "events": [event("purchase", amount=420, currency="RUB", resource="Продукты")],
+                "receipt_items": [{"name": "Хлеб <цельный>", "quantity": "2 шт.", "unit_price": "95", "amount": "190"},
+                                  {"name": "Молоко", "quantity": None, "unit_price": None, "amount": "230"}]}
+
+    def test_native_receipt_table_contains_checked_lines_and_positive_total(self):
+        self.telegram.media.return_value = b"receipt image"
+        self.model.plan.return_value = self.receipt_items_plan()
+        reply = "Записала покупку."
+        expected = [list(HEADERS), ["Хлеб <цельный>", "2 шт.", "95", "190"],
+                    ["Молоко", "—", "—", "230"], ["Итого по чеку", "—", "—", "420 ₽"]]
+
+        def send(method, payload):
+            self.assertEqual(method, "sendRichMessage")
+            self.assertTrue(self.sheets.events)
+            self.assertEqual(payload["chat_id"], 7)
+            message = payload["rich_message"]
+            self.assertTrue(message["skip_entity_detection"])
+            blocks = message["blocks"]
+            self.assertEqual(blocks[0], {"type": "paragraph", "text": reply})
+            self.assertEqual([[cell["text"] for cell in row] for row in blocks[1]["cells"]], expected)
+            self.assertTrue(all(cell["is_header"] for cell in blocks[1]["cells"][0]))
+            # Telegram can express a literal RichText value as fragments.
+            blocks[1]["cells"][1][0]["text"] = ["Хлеб ", "<цельный>"]
+            return {"chat": {"id": 7}, "message_id": 99, "rich_message": message}
+
+        def review(instructions, payload, schema, attachment):
+            if payload["phase"] == "before_write":
+                self.assertEqual(payload["proposed_receipt_table"], expected)
+                self.assertFalse(self.sheets.events)
+            else:
+                self.assertEqual(payload["telegram_receipt_table"], expected)
+                self.assertEqual(payload["telegram_text"], reply)
+            return {"verdict": "accept", "feedback": "", "reply": reply}
+
+        self.telegram.api.side_effect = send
+        self.critic.plan.side_effect = review
+        update = self.send_photo(41)
+        self.bot.process_update(update)
+        self.assertEqual(self.model.plan.call_args.args[2], RECEIPT_PLAN_SCHEMA)
+        self.telegram.api.assert_called_once()
+        self.assertEqual(self.telegram.message.call_count, 1)
+        self.assertEqual(self.bot.diary_audits.get(41), ("done", {}))
+
+    def test_partial_receipt_has_readable_items_and_no_unconfirmed_total(self):
+        plan = self.receipt_items_plan()
+        plan.update(decision="clarify", events=[], message="Какая итоговая сумма?")
+        self.telegram.media.return_value = b"receipt image"
+        self.model.plan.return_value = plan
+        self.critic.plan.return_value = {"verdict": "accept", "feedback": "", "reply": plan["message"]}
+        self.telegram.api.side_effect = lambda method, data: {
+            "chat": {"id": 7}, "message_id": 99, "rich_message": data["rich_message"],
+        }
+
+        self.send_photo(41)
+        self.assertFalse(self.sheets.events)
+        table = self.telegram.api.call_args.args[1]["rich_message"]["blocks"][1]["cells"]
+        self.assertEqual(len(table), 3)
+        self.assertEqual(table[-1][0]["text"], "Молоко")
+        self.assertEqual(self.bot.diary_audits.get(41), ("done", {}))
+
+    def test_rejected_rich_method_falls_back_to_the_same_table_as_text(self):
+        self.telegram.media.return_value = b"receipt image"
+        self.model.plan.return_value = self.receipt_items_plan()
+        self.telegram.api.side_effect = ProviderError("Telegram", 404)
+        self.critic.plan.return_value = {"verdict": "accept", "feedback": "", "reply": "Записала покупку."}
+
+        self.send_photo(41)
+        fallback = self.telegram.message.call_args.args[1]
+        self.assertIn("Хлеб <цельный> │ 2 шт. │ 95 │ 190", fallback)
+        self.assertIn("Итого по чеку │ — │ — │ 420 ₽", fallback)
+        self.assertEqual(self.critic.plan.call_args.args[1]["telegram_text"], fallback)
+        self.assertEqual(self.telegram.message.call_count, 2)
+
+    def test_uncertain_rich_delivery_is_not_repeated_as_plain_table(self):
+        self.telegram.media.return_value = b"receipt image"
+        self.model.plan.return_value = self.receipt_items_plan()
+        self.telegram.api.side_effect = ProviderError("Telegram", "connection")
+        self.critic.plan.return_value = {"verdict": "accept", "feedback": "", "reply": "Записала покупку."}
+
+        self.send_photo(41)
+        self.telegram.api.assert_called_once()
+        self.assertEqual(self.telegram.message.call_count, 2)
+        self.assertIn("доставка", self.telegram.message.call_args.args[1])
+        self.assertNotIn("Кол-во", self.telegram.message.call_args.args[1])
