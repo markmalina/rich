@@ -4,8 +4,9 @@
 const RX_READ = new Set([
   "'Входящие'!A1:H1", "'Входящие'!A2:A", "'События'!I1",
   "'События'!A2:O", "'События'!I2:L", "'Действия'!A2:G",
-  "'Действия'!I2", "'Правило'!A3:B5", "'Правило'!A7:D50", "'Входящие'!I1"
+  "'Действия'!I2", "'Входящие'!I1"
 ]);
+const RX_MANIFEST_RANGE = /^'(Манифест|Правило)'!(A3:B5|A7:D50)$/;
 
 function doPost(event) {
   try {
@@ -45,10 +46,15 @@ function rxAuthorized_(candidate, token) {
 function rxValues_(body, spreadsheet) {
   const range = body.range;
   if (typeof range !== 'string') return {error: 'unsupported operation'};
-  if (body.operation === 'manifest' && range === "'Манифест'!A1:D50") {
+  const manifestRange = RX_MANIFEST_RANGE.exec(range);
+  const oldManifestRequest = body.operation === 'manifest' && range === "'Манифест'!A1:D50";
+  if ((body.operation === 'read' && manifestRange) || oldManifestRequest) {
     const {sheets} = Sheets.Spreadsheets.get(spreadsheet, {fields: 'sheets(properties(title))'});
-    if (!(sheets || []).some(sheet => sheet.properties.title === 'Манифест')) return {values: []};
-    const result = Sheets.Spreadsheets.Values.get(spreadsheet, range, {valueRenderOption: 'UNFORMATTED_VALUE'});
+    const titles = (sheets || []).map(sheet => sheet.properties.title);
+    if (oldManifestRequest && !titles.includes('Манифест')) return {values: []};
+    const name = titles.includes('Манифест') ? 'Манифест' : 'Правило';
+    const target = oldManifestRequest ? range : "'" + name + "'!" + manifestRange[2];
+    const result = Sheets.Spreadsheets.Values.get(spreadsheet, target, {valueRenderOption: 'UNFORMATTED_VALUE'});
     return {values: result.values || []};
   }
   if (body.operation === 'replace_diary_events' && range === "'События'!A:O") {

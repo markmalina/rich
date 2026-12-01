@@ -16,13 +16,13 @@ class BootstrapTest(unittest.TestCase):
     def test_base_matches_bot_and_face_contract(self):
         base = workbook("БАЗА")
         sheets = {sheet["properties"]["title"]: sheet for sheet in base["sheets"]}
-        self.assertEqual(list(sheets), ["Входящие", "События", "Действия", "Правило", "Faces", "Экспорт Faces"])
+        self.assertEqual(list(sheets), ["Входящие", "События", "Действия", "Манифест", "Faces", "Экспорт Faces"])
         rows = sheets["Входящие"]["data"][0]["rowData"]
         self.assertEqual([cell["userEnteredValue"]["stringValue"] for cell in rows[0]["values"]],
                          [*INBOX_HEADERS, REVISION_HEADER])
         self.assertEqual(sheets["События"]["data"][0]["rowData"][0]["values"][8]["userEnteredValue"],
                          {"stringValue": "ID входящего"})
-        self.assertGreaterEqual(sheets["Правило"]["properties"]["gridProperties"]["columnCount"], 4)
+        self.assertGreaterEqual(sheets["Манифест"]["properties"]["gridProperties"]["columnCount"], 4)
         self.assertTrue(sheets["Экспорт Faces"]["properties"]["hidden"])
         self.assertEqual(sheets["Экспорт Faces"]["data"][0]["rowData"][0],
                          workbook("Витрина", face=True)["sheets"][0]["data"][0]["rowData"][0])

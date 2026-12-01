@@ -21,7 +21,9 @@ class DiaryReviewTest(unittest.TestCase):
         self.bot.diary_recovery = True
         self.bot.diary_reviewer = DiaryReviewer(self.critic, "Review fixtures")
         self.bot.diary_audits = DiaryAudits(self.bot.db)
-        self.sheets.diary_manifest = Mock(return_value=[["Прогулки записывать в километрах"]])
+        read = self.sheets.read
+        self.sheets.read = lambda area: ([["Прогулки записывать в километрах"]]
+                                         if area == "'Манифест'!A7:D50" else read(area))
         self.telegram.message.side_effect = lambda chat, text: {
             "chat": {"id": chat}, "text": text, "message_id": self.telegram.message.call_count,
         }
@@ -41,7 +43,7 @@ class DiaryReviewTest(unittest.TestCase):
         def verify_candidate(instructions, payload, schema):
             self.assertEqual(len(self.sheets.inbox), 1)
             self.assertEqual(payload["text"], self.message["text"])
-            self.assertIn("Прогулки записывать в километрах", instructions)
+            self.assertEqual(instructions.count("Прогулки записывать в километрах"), 1)
             if payload["phase"] == "after_delivery":
                 self.assertEqual(payload["telegram_text"], reply)
                 self.assertEqual(payload["stored_rows"][0]["quantity"], 15)

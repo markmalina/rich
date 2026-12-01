@@ -17,6 +17,7 @@ from .diary_review import DiaryAudits, DiaryReviewer
 from .onboarding import OAUTH_KEYS
 from .pilot_check import BOT_USERNAME, GOOGLE_EMAIL, KATRIN_TOKEN, KATRIN_USERNAMES, verify_telegram
 from .providers import Model, ProviderError, ScriptSheets, Telegram, TelegramAccessRevoked, TelegramPollConflict
+from .rich_rules import LOCAL_RULES, read_manifest_range
 
 
 # Change the operating mode through a reviewed Rich release.
@@ -310,6 +311,7 @@ def run_personal_route(env, mode):
             try:
                 sheets = ScriptSheets(session, env["KATRIN_PRECHECK_BRIDGE_URL"], env["KATRIN_PRECHECK_BRIDGE_TOKEN"], target)
                 worker.verify_ledger_schema(sheets)
+                read_manifest_range(sheets, LOCAL_RULES)
                 if mode == "live" and not any(
                         row and str(row[0]).startswith(f"tg-{profile}-") for row in sheets.read("'Входящие'!A2:A")):
                     return "owner_history_unconfirmed"
@@ -331,7 +333,7 @@ def run_personal_route(env, mode):
                     bot.put("personal_destination", destination)
                     bot.agent_name = "Катрин"
                     bot.diary_recovery = True
-                    logging.info("Katrin personal: %s profile and workbook verified", mode)
+                    logging.info("Katrin personal: %s profile, workbook and manifest verified", mode)
                     bot.run(personal_since=int(since), personal_test_text=test_text)
             except (TelegramAccessRevoked, TelegramPollConflict) as error:
                 hold.touch(mode=0o600, exist_ok=True)

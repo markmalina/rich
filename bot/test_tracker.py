@@ -178,7 +178,7 @@ class FakeGoogle:
             return list(self.events)
         if area == "'Действия'!A2:G":
             return list(ACTIONS.values())
-        if area in {"'Действия'!I2", "'Правило'!A7:D50"}:
+        if area in {"'Действия'!I2", "'Манифест'!A7:D50"}:
             return []
         raise AssertionError(area)
 

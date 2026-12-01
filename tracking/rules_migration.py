@@ -26,7 +26,9 @@ def rules_migration(snapshot, ref="main"):
     if not REF.fullmatch(ref):
         raise ValueError("invalid rules ref")
     sheets = {sheet["properties"]["title"]: sheet for sheet in snapshot["sheets"]}
-    rule = sheets["Правило"]
+    rule = sheets.get("Манифест") or sheets.get("Правило")
+    if rule is None:
+        raise ValueError("the manifest tab is missing")
     inbox = sheets["Входящие"]
     rule_id = rule["properties"]["sheetId"]
     inbox_id = inbox["properties"]["sheetId"]
@@ -35,7 +37,7 @@ def rules_migration(snapshot, ref="main"):
     if inbox_width < 8:
         raise ValueError("unsupported inbox width")
     if (rule_data.get("startRow"), rule_data.get("startColumn", 0)) != (2, 0):
-        raise ValueError("snapshot must start at Правило!A3")
+        raise ValueError("snapshot must start at the manifest tab A3")
 
     def values(data, count, *, follow_links=False):
         result = []
