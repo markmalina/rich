@@ -3,6 +3,8 @@
 
 """Stable Railway entry point for the Katrin service."""
 
+from contextlib import closing
+from datetime import datetime
 import json
 import os
 from pathlib import Path
@@ -11,13 +13,16 @@ from threading import Event
 from . import katrin_preflight, main as worker
 from .onboarding import OAUTH_KEYS
 from .pilot_check import BOT_USERNAME, GOOGLE_EMAIL, KATRIN_TOKEN, KATRIN_USERNAMES
-from .providers import ProviderError, Telegram, TelegramAccessRevoked, TelegramPollConflict
+from .providers import ProviderError, ScriptSheets, Telegram, TelegramAccessRevoked, TelegramPollConflict
 
 
 # Change the operating mode through a reviewed Rich release.
 START_MODE = "paused"
 IDENTITY_CLAIM = ".katrin-identity-20261201-confirmed-username"
 TEST_BASE_ID = "KATRIN_TEST_BASE_ID"
+TEST_PROBE_PROFILE = "KATRIN_TEST_PROBE_PROFILE_ID"
+PROBE_BOT_ID = 402612010000000001
+PROBE_MESSAGE_ID = 40120261201
 ACTIVE_BOT = "KATRIN_ACTIVE_BOT"
 ROUTE_HOLD = ".katrin-telegram-hold"
 MAIN_BOT = "katrinmalinbot"
@@ -134,6 +139,11 @@ def check_google_test_base(env):
                 summarize=lambda _: None)
             if bridge:
                 report["test_bridge"] = {"status": bridge["status"]}
+            if bridge and bridge["status"] == "ok" and env.get(TEST_PROBE_PROFILE):
+                result = katrin_preflight.section(
+                    report, "test_write", lambda: check_test_write(session, env, target), summarize=lambda _: None)
+                if result:
+                    report["test_write"] = result
 
     def check_reach_drive():
         with katrin_preflight.oauth_session(*(env[key] for key in OAUTH_KEYS)) as session:
@@ -172,6 +182,61 @@ def single_test_binding(env, target):
     if len(active) != 1 or target not in active.values():
         raise katrin_preflight.CheckFailed("test_binding_missing")
     return next(iter(active))
+
+
+class ProbeReply:
+    """Discard local replies. This transport has no Telegram client."""
+
+    def message(self, _chat_id, _text):
+        pass
+
+
+def check_test_write(session, env, target):
+    profile, = worker.pilot_user_ids(f"[{env[TEST_PROBE_PROFILE]}]")
+    sheets = ScriptSheets(session, env["KATRIN_PRECHECK_BRIDGE_URL"], env["KATRIN_PRECHECK_BRIDGE_TOKEN"], target)
+    if not any(row and str(row[0]).startswith(f"tg-{profile}-") for row in sheets.read("'Входящие'!A2:A")):
+        return {"status": "profile_history_missing"}
+    try:
+        return replay_test_record(Path(env["TRACKER_DATA_DIR"]), sheets, profile)
+    except worker.InboxPending:
+        return {"status": "write_pending"}
+
+
+def replay_test_record(root, sheets, profile):
+    import fcntl
+
+    state = root / ".tracker4-google-probe"
+    state.mkdir(mode=0o700, exist_ok=True)
+    received = datetime(2026, 12, 1, 17, 50, tzinfo=worker.MOSCOW)
+    message = {"chat": {"type": "private", "id": profile}, "from": {"id": profile},
+               "message_id": PROBE_MESSAGE_ID, "date": int(received.timestamp()),
+               "text": "/record Завтрак | Гранола Tracker 4 · синтетический контроль | 80 г"}
+    read_backs = []
+    with (state / "probe.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        for _ in range(2):
+            bot = worker.Bot(ProbeReply(), None, None, state, None)
+            with closing(bot.db):
+                bot.bind_telegram_sources(PROBE_BOT_ID)
+                bot.install_bound_sheets({profile: sheets}, None)
+                if bot.registered_sheet(profile) is not sheets:
+                    return {"status": "profile_not_bound"}
+                bot.dispatch(PROBE_MESSAGE_ID, message, received)
+                origin = bot.source_id(profile, PROBE_MESSAGE_ID)
+            inbox = [i for i, row in enumerate(sheets.read("'Входящие'!A2:A"), 2) if row and row[0] == origin]
+            events = [(i, row) for i, row in enumerate(sheets.read("'События'!A2:O"), 2)
+                      if len(row) > 8 and row[8] == origin]
+            if len(inbox) != 1 or len(events) != 1:
+                return {"status": "write_unconfirmed"}
+            event_row, event = events[0]
+            if len(event) <= 11 or event[3:6] != ["Завтрак", 80, "г"] or event[11] != f"{origin}-e1":
+                return {"status": "write_unconfirmed"}
+            read_backs.append((inbox[0], event_row))
+    if read_backs[0] != read_backs[1]:
+        return {"status": "replay_changed_rows"}
+    inbox, event = read_backs[0]
+    return {"status": "verified", "binding": "isolated_probe", "inbox_row": inbox,
+            "event_row": event, "replay": "same_rows"}
 
 
 def run_polling_route(env):
