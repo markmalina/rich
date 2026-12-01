@@ -38,6 +38,7 @@ PUBLIC_FAILURES = {
     "registry_owner_or_tag", "registry_shared", "registry_unconfigured", "workbook_schema",
     "group_id_invalid", "group_identity_mismatch", "group_membership_unconfirmed",
     "face_routes_schema", "face_route_invalid", "face_schema_or_target", "face_unconfigured", "telegram_identity",
+    "test_target_is_production", "test_binding_invalid", "test_binding_missing",
 }
 
 
