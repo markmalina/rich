@@ -7,7 +7,7 @@ import os
 from threading import Event
 
 from . import katrin_preflight, main as worker
-from .pilot_check import BOT_USERNAME
+from .pilot_check import BOT_USERNAME, KATRIN_TOKEN, KATRIN_USERNAMES
 
 
 # Change the operating mode through a reviewed Rich release.
@@ -31,9 +31,11 @@ def main():
 
     if START_MODE != "polling":
         raise SystemExit("Invalid Katrin start mode")
-    pilot_username = os.environ.get(BOT_USERNAME, "").casefold()
-    if os.environ.get("TRACKER_PILOT") != "1" or pilot_username != "katrinmalinabot":
+    pilot_username = os.environ.get(BOT_USERNAME, "").strip().removeprefix("@").casefold()
+    if os.environ.get("TRACKER_PILOT") != "1" or pilot_username not in KATRIN_USERNAMES:
         raise SystemExit("Katrin polling requires the Katrin Telegram pilot configuration")
+    if token := os.environ.get(KATRIN_TOKEN):
+        os.environ["TELEGRAM_BOT_TOKEN"] = token
     worker.main()
 
 

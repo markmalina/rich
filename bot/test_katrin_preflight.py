@@ -27,6 +27,19 @@ class KatrinPreflightTest(unittest.TestCase):
         self.telegram = self.enterContext(patch.object(k, "verify_telegram", return_value={"id": 391}))
         self.enterContext(patch.object(k, "oauth_session"))
 
+    def test_named_secret_takes_precedence_for_the_configured_katrin_bot(self):
+        self.env.update({k.KATRIN_TOKEN: "synthetic-token", k.BOT_USERNAME: "KatrinMalinBot"})
+        telegram = self.enterContext(patch.object(k, "Telegram"))
+        self.enterContext(patch.object(k, "account", side_effect=k.CheckFailed("unexpected_account")))
+
+        report, ok = k.run("inspect", self.env)
+
+        self.assertFalse(ok)
+        self.assertEqual(report["telegram"]["status"], "ok")
+        self.assertEqual(telegram.call_args.args[1], "synthetic-token")
+        self.telegram.assert_called_once_with(telegram.return_value, "katrinmalinbot")
+        self.assertNotIn("synthetic-token", json.dumps(report))
+
     def test_wrong_address_blocks_all_google_resources_without_printing_provider_text(self):
         self.enterContext(patch.object(k, "google", return_value={"user": {"emailAddress": "wrong@example.invalid"}}))
         api = self.enterContext(patch.object(k, "PilotProvisioner"))
