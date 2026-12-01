@@ -21,7 +21,7 @@ from .onboarding import (
     PilotProvisioner, init_registry, oauth_session,
 )
 from .pilot_check import GOOGLE_EMAIL, verify_telegram
-from .providers import ProviderError, SHEETS_URL, Sheets, Telegram, request
+from .providers import ProviderError, SHEETS_URL, ScriptSheets, Sheets, Telegram, request
 from .rich_rules import REVISION_HEADER, RULE_TAB, SCHEMA
 
 VOLUME_REGISTRY = "@katrin-volume"
@@ -188,16 +188,27 @@ def registry(session, env, bot_id, mode):
     return verify_registry(session, target, expected)
 
 
-def inspect_base(session, base_id):
-    target = checked_id(base_id)
-    pilot = PilotProvisioner(session, target)
-    pilot.base_metadata(target)
-    sheets = pilot.registry
+def verify_workbook_schema(sheets):
     if (sheets.read("'Входящие'!A1:H1") != [INBOX_HEADERS]
             or sheets.read("'События'!I1") != [["ID входящего"]]
             or sheets.read("'Входящие'!I1") != [[REVISION_HEADER]]
             or ["Версия схемы", SCHEMA] not in sheets.read(RULE_TAB)):
         raise CheckFailed("workbook_schema")
+
+
+def inspect_base(session, base_id):
+    target = checked_id(base_id)
+    pilot = PilotProvisioner(session, target)
+    pilot.base_metadata(target)
+    verify_workbook_schema(pilot.registry)
+    return target
+
+
+def inspect_bridge(session, env, base_id):
+    """Check the existing workbook-scoped Rich bridge through its read API."""
+    target = checked_id(base_id)
+    sheets = ScriptSheets(session, env["KATRIN_PRECHECK_BRIDGE_URL"], env["KATRIN_PRECHECK_BRIDGE_TOKEN"], target)
+    verify_workbook_schema(sheets)
     return target
 
 
@@ -302,6 +313,8 @@ def run(mode, env):
             return account(google_session, env[GOOGLE_EMAIL])
         owner = section(report, "google_account", check_account)
         base = env.get("KATRIN_PRECHECK_WORKBOOK_ID") or env.get("TRACKER_SPREADSHEET_ID")
+        if any(env.get(name) for name in ("KATRIN_PRECHECK_BRIDGE_URL", "KATRIN_PRECHECK_BRIDGE_TOKEN")):
+            section(report, "workbook_bridge", lambda: inspect_bridge(tg, env, base))
         if owner:
             if bot_id:
                 section(report, "registry", lambda: registry(google_session, env, bot_id, mode))
