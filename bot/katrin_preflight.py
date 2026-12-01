@@ -36,6 +36,7 @@ PUBLIC_FAILURES = {
     "unexpected_account", "account_id_missing", "invalid_file_id", "registry_search_incomplete",
     "registry_identity_ambiguous", "volume_missing", "volume_identity_conflict", "previous_creation_unconfirmed",
     "registry_owner_or_tag", "registry_shared", "registry_unconfigured", "workbook_schema",
+    "group_id_invalid", "group_identity_mismatch", "group_membership_unconfirmed",
     "face_routes_schema", "face_route_invalid", "face_schema_or_target", "face_unconfigured", "telegram_identity",
 }
 
@@ -249,6 +250,28 @@ def section(report, name, operation, *, summarize=fingerprint):
         report[name] = {"status": "configuration_or_response_error"}
 
 
+def inspect_group(telegram, bot_id, raw_id):
+    """Check only the named pilot chat. Report no participant identifiers."""
+    if not re.fullmatch(r"-[1-9][0-9]{0,16}", raw_id):
+        raise CheckFailed("group_id_invalid")
+    chat_id = int(raw_id)
+    chat = telegram.api("getChat", {"chat_id": chat_id})
+    if chat.get("id") != chat_id or chat.get("type") not in {"group", "supergroup"} or chat.get("title") != "Друзья":
+        raise CheckFailed("group_identity_mismatch")
+    member = telegram.api("getChatMember", {"chat_id": chat_id, "user_id": bot_id})
+    if member.get("user", {}).get("id") != bot_id:
+        raise CheckFailed("group_membership_unconfirmed")
+    role = member.get("status")
+    if role not in {"administrator", "member", "restricted", "left", "kicked"}:
+        raise CheckFailed("group_membership_unconfirmed")
+    private = not (chat.get("username") or chat.get("active_usernames"))
+    hidden = not chat.get("has_visible_history", False)
+    forum = bool(chat.get("is_forum"))
+    ready = chat["type"] == "supergroup" and private and hidden and not forum and role == "administrator"
+    return {"status": "ok" if ready else "configuration_required", "type": chat["type"],
+            "bot_role": role, "private": private, "hidden_history": hidden, "forum": forum}
+
+
 def run(mode, env):
     import requests
     names = ("telegram", "google_account", "registry", "workbook", "face")
@@ -259,30 +282,39 @@ def run(mode, env):
     with ExitStack() as stack:
         tg = stack.enter_context(requests.Session())
         def check_telegram():
-            token = env.get("KATRIN_PROBE_TOKEN") or env["TELEGRAM_BOT_TOKEN"]
-            identity = verify_telegram(Telegram(tg, token), "KatrinMalinaBot")
+            identity = verify_telegram(telegram, "KatrinMalinaBot")
             if type(identity.get("id")) is not int or identity["id"] <= 0:
                 raise CheckFailed("telegram_identity")
             return identity["id"]
+        telegram = Telegram(tg, env.get("KATRIN_PROBE_TOKEN") or env.get("TELEGRAM_BOT_TOKEN", ""))
         bot_id = section(report, "telegram", check_telegram)
+        if env.get("KATRIN_PRECHECK_GROUP_ID"):
+            report["telegram_group"] = {"status": "blocked"}
+            if bot_id:
+                result = section(report, "telegram_group", lambda: inspect_group(
+                    telegram, bot_id, env["KATRIN_PRECHECK_GROUP_ID"]), summarize=lambda value: None)
+                if result:
+                    report["telegram_group"] = result
         google_session = None
         def check_account():
             nonlocal google_session
             google_session = stack.enter_context(oauth_session(*(env[key] for key in OAUTH_KEYS)))
             return account(google_session, env[GOOGLE_EMAIL])
         owner = section(report, "google_account", check_account)
+        base = env.get("KATRIN_PRECHECK_WORKBOOK_ID") or env.get("TRACKER_SPREADSHEET_ID")
         if owner:
-            base = env.get("KATRIN_PRECHECK_WORKBOOK_ID") or env.get("TRACKER_SPREADSHEET_ID")
             if bot_id:
                 section(report, "registry", lambda: registry(google_session, env, bot_id, mode))
             section(report, "workbook", lambda: inspect_base(google_session, base))
-            if isinstance(base, str) and FILE_ID.fullmatch(base):
-                report["workbook"]["fingerprint"] = fingerprint(base)
             configured_registry = env.get("TRACKER_PILOT_REGISTRY_ID", "")
             if FILE_ID.fullmatch(configured_registry):
                 report["registry"]["fingerprint"] = fingerprint(configured_registry)
             section(report, "face", lambda: inspect_faces(google_session, base), summarize=lambda values: values)
-    required = names if mode == "inspect" else names[:3]
+        if isinstance(base, str) and FILE_ID.fullmatch(base):
+            report["workbook"]["configured_fingerprint"] = fingerprint(base)
+    required = list(names if mode == "inspect" else names[:3])
+    if mode == "inspect" and "telegram_group" in report:
+        required.append("telegram_group")
     return report, all(report[name]["status"] == "ok" for name in required)
 
 

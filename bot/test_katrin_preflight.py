@@ -48,7 +48,8 @@ class KatrinPreflightTest(unittest.TestCase):
         create = self.enterContext(patch.object(k, "provision_registry"))
         report, ok = k.run("inspect", self.env)
         self.assertFalse(ok)
-        self.assertEqual(report["workbook"], {"status": "ok", "fingerprint": k.fingerprint("sensitive-base")})
+        self.assertEqual(report["workbook"], {"status": "ok", "fingerprint": k.fingerprint("sensitive-base"),
+                                              "configured_fingerprint": k.fingerprint("sensitive-base")})
         self.assertEqual(report["registry"], {"status": "provider_error", "http": 404,
                                               "fingerprint": k.fingerprint("sensitive-registry")})
         self.assertEqual(report["face"]["http"], 403)
@@ -57,6 +58,20 @@ class KatrinPreflightTest(unittest.TestCase):
         self.assertNotIn("sensitive", json.dumps(report))
         registry.assert_called_once()
         create.assert_not_called()
+
+    def test_group_requires_the_exact_chat_and_self_admin_in_a_private_supergroup(self):
+        chat = {"id": -123, "type": "group", "title": "Друзья"}
+        member = {"user": {"id": 391}, "status": "member"}
+        telegram = Mock()
+        telegram.api.side_effect = lambda method, args: chat if method == "getChat" else member
+        self.assertEqual(k.inspect_group(telegram, 391, "-123")["status"], "configuration_required")
+        chat["type"], member["status"] = "supergroup", "administrator"
+        self.assertEqual(k.inspect_group(telegram, 391, "-123")["status"], "ok")
+        chat["has_visible_history"] = True
+        self.assertEqual(k.inspect_group(telegram, 391, "-123")["status"], "configuration_required")
+        chat["title"] = "Unrelated"
+        with self.assertRaises(k.CheckFailed):
+            k.inspect_group(telegram, 391, "-123")
 
     def test_cli_prints_only_sanitized_output_on_unexpected_failure(self):
         with patch.object(k, "run", side_effect=RuntimeError(self.secret)), patch.object(k.logging, "disable"):
