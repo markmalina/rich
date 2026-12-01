@@ -39,7 +39,7 @@ from .providers import (
 )
 from .practices import PracticeBook, practice_private_group_message
 from .quiet_groups import QuietGroups, configured_tracking_groups
-from .rich_rules import LOCAL_RULES, RichRules
+from .rich_rules import LOCAL_RULES, TELEGRAM_PROMPT_FILES, RichRules
 from .rx_acceptance import Acceptance, serve_operator
 from .sales import Sales
 from .voice_check import VoiceCheck
@@ -160,7 +160,9 @@ class Bot:
         self.bound_sheets = {}
         self.bound_rules = None
         self.owner_voice_probe = None
-        self.instructions = (ROOT / "tracking/telegram-prompt.md").read_text(encoding="utf-8")
+        self.instructions = "\n\n".join(
+            (ROOT / "tracking" / name).read_text(encoding="utf-8") for name in TELEGRAM_PROMPT_FILES
+        )
         self.db = sqlite3.connect(directory / "bot.sqlite")
         self.db.execute("CREATE TABLE IF NOT EXISTS state (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
         self.db.execute("CREATE TABLE IF NOT EXISTS receipts (id INTEGER PRIMARY KEY, received TEXT NOT NULL)")
@@ -888,6 +890,7 @@ class Bot:
             )
         try:
             plan = self.model.plan(instructions, {
+                "channel": "private", "assistant": self.agent_name,
                 "received_at_msk": received.isoformat(), "sent_at_msk": sent.isoformat(),
                 "text": text, "transcript": extracted, "has_image": bool(image),
                 "actions": [[key, *value[1:3]] for key, value in actions.items()],
