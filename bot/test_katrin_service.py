@@ -169,6 +169,32 @@ class KatrinServiceTests(unittest.TestCase):
         self.assertEqual(result["test_target"], {"status": "test_target_is_production"})
         bridge.assert_not_called()
 
+    def test_google_record_replays_through_the_bound_handler(self):
+        class ClosedTestSheets(MediaGoogle):
+            def read(self, area):
+                if area == "'Входящие'!A1:H1":
+                    return [katrin_service.worker.INBOX_HEADERS]
+                if area == "'События'!I1":
+                    return [["ID входящего"]]
+                return super().read(area)
+
+        with TemporaryDirectory() as root:
+            sheets = ClosedTestSheets()
+            sheets.inbox.append(["tg-7-10"])
+            bridge = self.enterContext(patch.object(katrin_service, "ScriptSheets", return_value=sheets))
+            env = {katrin_service.TEST_PROBE_PROFILE: "7", "TRACKER_DATA_DIR": root,
+                   "KATRIN_PRECHECK_BRIDGE_URL": "fixture", "KATRIN_PRECHECK_BRIDGE_TOKEN": "fixture"}
+            self.assertEqual(katrin_service.check_test_write(None, {**env, katrin_service.TEST_PROBE_PROFILE: "8"},
+                                                             sheets.spreadsheet_id),
+                             {"status": "profile_history_missing"})
+            self.assertEqual(katrin_service.check_test_write(None, env, sheets.spreadsheet_id),
+                             {"status": "verified", "binding": "isolated_probe", "inbox_row": 3,
+                              "event_row": 2, "replay": "same_rows"})
+            self.assertEqual(len(sheets.inbox), 2)
+            self.assertEqual(len(sheets.events), 1)
+            self.assertEqual(bridge.call_count, 2)
+            self.worker.assert_not_called()
+
     def test_each_reserve_replays_and_rolls_back_without_resetting_bindings_or_cursor(self):
         names = {katrin_service.MAIN_BOT: 11, "erexobot": 22, "katrinmalinabot": 33}
         for reserve in ("erexobot", "katrinmalinabot"):
