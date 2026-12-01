@@ -62,15 +62,34 @@ class LiveRulesTest(unittest.TestCase):
         self.assertEqual(first[:2], second[:2])
         self.assertNotEqual(first[2], second[2])
         self.assertEqual(self.rules.resolve.call_count, 2)
-        self.assertEqual(self.rules.document.call_count, 2)
+        self.assertEqual(self.rules.document.call_count, 3)
+        self.rules.document.assert_any_call("a" * 40, "diary-prompt.md")
         self.rules.resolve.return_value = "b" * 40
         third = self.rules.read(RuleSheet())
         self.assertEqual(third[0], "b" * 40)
         self.assertNotIn("a" * 40, third[1])
-        self.assertEqual(self.rules.document.call_count, 4)
+        self.assertEqual(self.rules.document.call_count, 6)
         self.rules.resolve.side_effect = ProviderError("Rich", 503)
         with self.assertRaises(ProviderError):
             self.rules.read(RuleSheet())
+
+    def test_private_route_passes_bundled_diary_prompt_without_a_rule_tab(self):
+        sheet, telegram, model = RuleSheet(), Mock(), Mock()
+        model.plan.return_value = {"decision": "clarify", "continues": False, "extracted": None,
+                                   "message": "Как учесть травяной настой?", "events": []}
+        message = {"chat": {"id": 7}, "from": {"id": 7}, "message_id": 5,
+                   "text": "Выпил травяной настой", "date": int(NOW.timestamp())}
+        with TemporaryDirectory() as root:
+            bot = Bot(telegram, sheet, model, Path(root), 7)
+            try:
+                bot.agent_name = "Катрин"
+                bot.dispatch(5, message, NOW)
+            finally:
+                bot.db.close()
+        instructions, payload, *_ = model.plan.call_args.args
+        self.assertIn("Правила ведения Дневника Rich", instructions)
+        self.assertEqual((payload["channel"], payload["assistant"]), ("private", "Катрин"))
+        self.assertFalse(sheet.events)
 
     def test_recovery_does_not_replan_prepared_events_after_changes(self):
         sheet, telegram, model = RuleSheet(), Mock(), Mock()
