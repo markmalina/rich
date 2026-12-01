@@ -6,7 +6,7 @@ import unittest
 from unittest.mock import patch
 
 from . import katrin_service
-from .pilot_check import BOT_USERNAME
+from .pilot_check import BOT_USERNAME, KATRIN_TOKEN
 
 
 SERVICE = {"RAILWAY_SERVICE_NAME": "katrin-bot"}
@@ -21,8 +21,9 @@ class KatrinServiceTests(unittest.TestCase):
         self.wait = event.return_value.wait
 
     def test_incident_hold_skips_inspection_and_polling(self):
-        with patch.dict(os.environ, PILOT, clear=True), patch("builtins.print"):
+        with patch.dict(os.environ, {**PILOT, KATRIN_TOKEN: "synthetic-token"}, clear=True), patch("builtins.print"):
             katrin_service.main()
+            self.assertNotIn("TELEGRAM_BOT_TOKEN", os.environ)
         self.inspect.assert_not_called()
         self.worker.assert_not_called()
         self.wait.assert_called_once_with()
@@ -56,6 +57,14 @@ class KatrinServiceTests(unittest.TestCase):
         self.worker.assert_called_once_with()
         self.inspect.assert_not_called()
         self.wait.assert_not_called()
+
+    def test_named_secret_is_used_by_the_polling_worker(self):
+        env = {**PILOT, BOT_USERNAME: "KatrinMalinBot", KATRIN_TOKEN: "synthetic-token",
+               "TELEGRAM_BOT_TOKEN": "former-token"}
+        with patch.dict(os.environ, env, clear=True), patch.object(katrin_service, "START_MODE", "polling"):
+            katrin_service.main()
+            self.assertEqual(os.environ["TELEGRAM_BOT_TOKEN"], "synthetic-token")
+        self.worker.assert_called_once_with()
 
     def test_invalid_service_or_polling_identity_cannot_start(self):
         cases = (

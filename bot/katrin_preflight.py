@@ -20,7 +20,7 @@ from .onboarding import (
     DRIVE_ABOUT_URL, DRIVE_URL, FILE_ID, OAUTH_KEYS, SHEET_MIME, WRITE_REJECTED,
     PilotProvisioner, init_registry, oauth_session,
 )
-from .pilot_check import GOOGLE_EMAIL, verify_telegram
+from .pilot_check import BOT_USERNAME, GOOGLE_EMAIL, KATRIN_TOKEN, KATRIN_USERNAMES, verify_telegram
 from .providers import ProviderError, SHEETS_URL, ScriptSheets, Sheets, Telegram, request
 from .rich_rules import REVISION_HEADER, RULE_TAB, SCHEMA
 
@@ -299,11 +299,15 @@ def run(mode, env):
     with ExitStack() as stack:
         tg = stack.enter_context(requests.Session())
         def check_telegram():
-            identity = verify_telegram(telegram, "KatrinMalinaBot")
+            expected = env.get(BOT_USERNAME, "KatrinMalinaBot").strip().removeprefix("@").casefold()
+            if expected not in KATRIN_USERNAMES:
+                raise CheckFailed("telegram_identity")
+            identity = verify_telegram(telegram, expected)
             if type(identity.get("id")) is not int or identity["id"] <= 0:
                 raise CheckFailed("telegram_identity")
             return identity["id"]
-        telegram = Telegram(tg, env.get("KATRIN_PROBE_TOKEN") or env.get("TELEGRAM_BOT_TOKEN", ""),
+        token = env.get(KATRIN_TOKEN) or env.get("KATRIN_PROBE_TOKEN") or env.get("TELEGRAM_BOT_TOKEN", "")
+        telegram = Telegram(tg, token,
                             state_dir=env.get("TRACKER_DATA_DIR"))
         bot_id = section(report, "telegram", check_telegram)
         if env.get("KATRIN_PRECHECK_GROUP_ID"):

@@ -29,6 +29,7 @@ from .onboarding import FILE_ID, OAUTH_KEYS, PilotProvisioner, oauth_session, ru
 from .operations import Operations
 from .pilot import Pilot
 from .pilot_check import (
+    KATRIN_USERNAMES,
     BOT_USERNAME, GOOGLE_EMAIL, PILOT_CONFIG_REQUIRED, SCRIPT_SETTINGS, legacy_google_settings, report_config,
     verify_telegram,
 )
@@ -1057,7 +1058,7 @@ def run_worker():
         if pilot:
             provisioner = PilotProvisioner(oauth_session(*(os.environ[name] for name in OAUTH_KEYS)),
                                            runtime_registry_id(os.environ, account["id"]),
-                                           label="Катрин" if account["username"].casefold() == "katrinmalinabot" else "RX")
+                                           label="Катрин" if account["username"].casefold() in KATRIN_USERNAMES else "RX")
             provisioner.verify_registry(os.environ[GOOGLE_EMAIL])
         if owner and not telegram_only:
             spreadsheet = os.environ["TRACKER_SPREADSHEET_ID"]
@@ -1075,7 +1076,7 @@ def run_worker():
         bot.bind_telegram_sources(account["id"], os.environ.get("TRACKER_SOURCE_NAMESPACE"))
         if archive := os.environ.get("TRACKER_LEGACY_ORIGINALS_DIR"):
             bot.original_archive = Path(archive)
-        if account["username"].casefold() == "katrinmalinabot":
+        if account["username"].casefold() in KATRIN_USERNAMES:
             bot.agent_name = "Катрин"
         if "TRACKER_RICH_RULES_REF" in os.environ:
             bot.rules = RichRules(session, os.environ["TRACKER_RICH_RULES_REF"])
