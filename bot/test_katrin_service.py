@@ -200,6 +200,7 @@ class KatrinServiceTests(unittest.TestCase):
             env = {**PILOT, katrin_service.ACTIVE_BOT: katrin_service.MAIN_BOT,
                    "TRACKER_DATA_DIR": root, "TRACKER_OWNER_ID": "7", "TRACKER_SPREADSHEET_ID": "owner-book",
                    "KATRIN_PRECHECK_WORKBOOK_ID": "owner-book", "KATRIN_PERSONAL_TEST_BOOK": "test-book",
+                   "KATRIN_PERSONAL_TEST_TEXT": "fixture",
                    "KATRIN_PERSONAL_START_AT": "1796137200", KATRIN_TOKEN: "fixture",
                    "OPENAI_API_KEY": "fixture", "KATRIN_PRECHECK_BRIDGE_URL": "fixture",
                    "KATRIN_PRECHECK_BRIDGE_TOKEN": "fixture"}
@@ -218,7 +219,10 @@ class KatrinServiceTests(unittest.TestCase):
                 sheets.read.return_value = [["tg-8-10"]]
                 self.assertEqual(katrin_service.run_personal_route(env, "live"), "owner_history_unconfirmed")
                 self.assertEqual(run.call_count, 2)
-                self.assertEqual(run.call_args.kwargs, {"personal_since": 1796137200})
+                self.assertEqual(run.call_args_list[0].kwargs,
+                                 {"personal_since": 1796137200, "personal_test_text": "fixture"})
+                self.assertEqual(run.call_args_list[1].kwargs,
+                                 {"personal_since": 1796137200, "personal_test_text": None})
                 self.assertEqual(verify.call_count, 2)
                 self.assertEqual(verify.call_args.args[1], katrin_service.MAIN_BOT)
 
@@ -228,19 +232,20 @@ class KatrinServiceTests(unittest.TestCase):
             bot = katrin_service.worker.Bot(telegram, None, None, Path(root), 7)
             self.addCleanup(bot.db.close)
             good = {"update_id": 5, "message": {"chat": {"type": "private", "id": 7},
-                                               "from": {"id": 7}, "date": 101}}
+                                               "from": {"id": 7}, "date": 101, "text": "fixture"}}
             old = {"update_id": 6, "message": {**good["message"], "date": 99}}
             stranger = {"update_id": 7, "message": {**good["message"], "from": {"id": 8}}}
             group = {"update_id": 8, "message": {**good["message"], "chat": {"type": "group", "id": -7}}}
-            telegram.api.side_effect = [[good, old, stranger, group], ProviderError("Telegram", 503),
+            ordinary = {"update_id": 9, "message": {**good["message"], "text": "ordinary note"}}
+            telegram.api.side_effect = [[good, old, stranger, group, ordinary], ProviderError("Telegram", 503),
                                         ProviderError("Telegram", 503)]
             with patch.object(bot, "process_update") as process, patch.object(katrin_service.worker.time, "sleep") as sleep:
                 with self.assertRaises(ProviderError):
-                    bot.run(personal_since=100)
+                    bot.run(personal_since=100, personal_test_text="fixture")
             process.assert_called_once_with(good)
             sleep.assert_called_once_with(20)
             self.assertEqual(telegram.api.call_count, 3)
-            self.assertEqual(bot.get("offset"), 9)
+            self.assertEqual(bot.get("offset"), 10)
 
     def test_each_reserve_replays_and_rolls_back_without_resetting_bindings_or_cursor(self):
         names = {katrin_service.MAIN_BOT: 11, "erexobot": 22, "katrinmalinabot": 33}
