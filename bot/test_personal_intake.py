@@ -29,6 +29,38 @@ class PersonalIntakeTest(unittest.TestCase):
         self.bot = Bot(self.telegram, None, None, self.directory, 7, live_progress=Mock())
         self.addCleanup(self.bot.db.close)
 
+    def test_replay_handoff_keeps_source_in_memory_and_survives_restart_as_marker(self):
+        import json
+
+        db = self.bot.db
+        db.execute("CREATE TABLE personal_intake (id INTEGER PRIMARY KEY, payload TEXT NOT NULL)")
+        intake = PersonalIntake(self.bot, 100, None, retryable)
+        example = update(10, text="/replay 2026-10-13 06:47 private fixture")
+        quoted = update(11, text="обычное рабочее сообщение")
+        quoted["message"].update(reply_to_message=example["message"], quote={"text": "private fixture"})
+        intake._store(db, [example, quoted])
+        saved = db.execute("SELECT payload FROM personal_intake ORDER BY id").fetchall()
+        self.assertNotIn("private fixture", repr(saved))
+        self.assertTrue(json.loads(saved[0][0])["message"]["replay_interrupted"])
+        self.assertEqual(intake.take(db), [example])
+        # Even if the worker dies before acknowledging the update, the restarted process
+        # can only ask for a new example. A second model run or diary write is impossible.
+        reopened = PersonalIntake(self.bot, 100, None, retryable)
+        reopened._restore(db)
+        marker = reopened.take(db)[0]
+        self.assertTrue(marker["message"]["replay_interrupted"])
+        self.assertEqual(marker["message"]["text"], "/replay")
+        self.bot.diary_replay_enabled = True
+        self.bot.process_update(marker)
+        self.assertIn("ещё раз", self.telegram.message.call_args.args[1])
+        with db:
+            reopened.complete(db, 10)
+        ordinary = reopened.take(db)[0]
+        self.assertEqual(ordinary["message"]["text"], "обычное рабочее сообщение")
+        self.assertNotIn("reply_to_message", ordinary["message"])
+        self.assertNotIn("quote", ordinary["message"])
+        self.assertFalse(any(call.args[0] == 10 for call in self.bot.live_progress.ack.call_args_list))
+
     def test_second_message_is_acknowledged_while_first_is_still_being_handled(self):
         handling, second_ack, both_done = Event(), Event(), Event()
         processed, acked, offsets = [], [], []

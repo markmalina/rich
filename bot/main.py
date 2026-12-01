@@ -15,6 +15,7 @@ import tempfile
 from threading import Event
 import time
 
+from . import diary_replay
 from .ai_quota import AIQuota
 from .coaching import Coaching
 from .demo_checkout import DemoCheckout
@@ -234,6 +235,7 @@ class Bot:
         self.diary_reviewer = None
         self.question_reviewer = None
         self.diary_audits = None
+        self.diary_replay_enabled = False
         self.diary_recovery = False
         self.groups = None
         self.quiet_groups = None
@@ -415,6 +417,8 @@ class Bot:
 
     def feedback_chat(self, update):
         message = update.get("message", {})
+        if diary_replay.command(message):
+            return None
         chat = message.get("chat", {})
         author = message.get("from", {})
         user = author.get("id")
@@ -435,6 +439,10 @@ class Bot:
         return None
 
     def process_update(self, update):
+        if diary_replay.command(update.get("message", {})):
+            return diary_replay.respond(self, update)
+        if diary_replay.command(update.get("edited_message", {})):
+            return
         chat = self.feedback_chat(update)
         if chat is None:
             return self.route_update(update)
@@ -1217,16 +1225,13 @@ class Bot:
         previous = self.get("question")
         if mime in IMAGE_TYPES:
             self.progress_stage(update_id, chat, "Читаю правила и справочник Дневника")
-        revision = None
-        if self.rules is None:
-            instructions = self.instructions
-            local_rules = read_manifest_range(self.sheets, LOCAL_RULES)
-        else:
-            try:
-                revision, instructions, local_rules = self.rules.read(self.sheets)
-            except ProviderError as error:
-                logging.warning("Правила записи RX: %s", error)
-                raise InboxPending() from None
+        try:
+            revision, instructions = self.diary_instructions()
+        except ProviderError as error:
+            if self.rules is None:
+                raise
+            logging.warning("Правила записи RX: %s", error)
+            raise InboxPending() from None
         if getattr(self, "agent_name", "eRex") == "Катрин" and not message.get("forward_origin"):
             practice = PracticeBook(self.inbox_writes.db, self.inbox_writes)
             answer = practice.handle(self.sheets, chat=chat, message_id=message["message_id"],
@@ -1242,8 +1247,6 @@ class Bot:
         actions = action_catalog(self.sheets.read("'Действия'!A2:G"))
         sent = dt.datetime.fromtimestamp(message["date"], MOSCOW)
         image = (original.read_bytes(), mime) if mime in IMAGE_TYPES else None
-        if local_rules:
-            instructions += self.diary_rule_text("Пункты Манифеста владельца", local_rules)
         payload = {
             "channel": "private", "assistant": self.agent_name,
             "received_at_msk": received.isoformat(), "sent_at_msk": sent.isoformat(),
@@ -1292,6 +1295,16 @@ class Bot:
             self.stage_batch(EventWrite(**batch))
         else:
             self.reply(update_id, chat, candidate["draft"], candidate["question"])
+
+    def diary_instructions(self):
+        if self.rules is None:
+            revision, instructions = None, self.instructions
+            local_rules = read_manifest_range(self.sheets, LOCAL_RULES)
+        else:
+            revision, instructions, local_rules = self.rules.read(self.sheets)
+        if local_rules:
+            instructions += self.diary_rule_text("Пункты Манифеста владельца", local_rules)
+        return revision, instructions
 
     @staticmethod
     def diary_rule_text(title, rows):

@@ -428,6 +428,7 @@ def run_personal_route(env, mode):
                         return "destination_mismatch"
                     bot.put("personal_destination", destination)
                     bot.agent_name = "Катрин"
+                    bot.diary_replay_enabled = mode == "live"
                     bot.diary_recovery = True
                     logging.info("Katrin personal: %s profile, workbook and manifest verified", mode)
                     phase = "polling"

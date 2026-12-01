@@ -9,6 +9,7 @@ import logging
 import sqlite3
 from threading import Condition, Event, Thread
 
+from . import diary_replay
 from .ledger import MOSCOW
 from .providers import ProviderError, TelegramAccessRevoked, TelegramFloodWait, TelegramPollConflict
 
@@ -29,6 +30,8 @@ class PersonalIntake:
         self.ready_through = -1
         self.failure = None
         self.waiting = OrderedDict()
+        # A replay source lives until its first handoff. SQLite contains only the restart marker.
+        self.replay_sources = {}
         self.editing = None
         self.editor = Thread(target=self._refresh_waiting, name="personal-queue-progress", daemon=True)
         self.thread = Thread(target=self._run, name="personal-telegram-intake", daemon=True)
@@ -139,8 +142,12 @@ class PersonalIntake:
         cursor = max(item["update_id"] for item in updates) + 1
         with db:
             for item in accepted:
-                db.execute("INSERT OR IGNORE INTO personal_intake VALUES (?, ?)",
-                           (item["update_id"], json.dumps(item, ensure_ascii=False)))
+                stored = diary_replay.transport_update(item)
+                inserted = db.execute("INSERT OR IGNORE INTO personal_intake VALUES (?, ?)",
+                                      (item["update_id"], json.dumps(stored, ensure_ascii=False)))
+                if inserted.rowcount and stored["message"].get("replay_interrupted"):
+                    with self.condition:
+                        self.replay_sources[item["update_id"]] = item
                 db.execute("INSERT OR IGNORE INTO receipts VALUES (?, ?)", (item["update_id"], stamp))
             db.execute("INSERT OR REPLACE INTO state VALUES ('personal_intake_offset', ?)", (str(cursor),))
             self._sync_worker_offset(db)
@@ -206,4 +213,4 @@ class PersonalIntake:
             self.condition.wait_for(lambda: self.editing != update_id)
             if self.failure is not None:
                 raise self.failure
-            return [update]
+            return [self.replay_sources.pop(update_id, update)]

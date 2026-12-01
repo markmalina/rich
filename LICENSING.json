@@ -46,6 +46,8 @@
     "bot/test_katrin_preflight.py": "AGPL-3.0-only",
     "bot/test_katrin_service.py": "AGPL-3.0-only",
     "bot/ledger.py": "AGPL-3.0-only",
+    "bot/diary_replay.py": "AGPL-3.0-only",
+    "bot/test_diary_replay.py": "AGPL-3.0-only",
     "bot/diary_review.py": "AGPL-3.0-only",
     "bot/main.py": "AGPL-3.0-only",
     "bot/receipt_table.py": "AGPL-3.0-only",

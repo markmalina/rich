@@ -1,0 +1,177 @@
+# SPDX-FileCopyrightText: 2026 System Rich contributors
+# SPDX-License-Identifier: AGPL-3.0-only
+
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import Mock
+
+from .diary_review import DiaryAudits, DiaryReviewer
+from .main import Bot
+from .test_intake_guards import plan
+from .test_tracker import FakeGoogle, NOW, event
+
+
+class DiaryReplayTest(unittest.TestCase):
+    source = "Сделал 13 отжиманий.\nДлительность не засекал."
+    previous_question = {"text": "Я оплатил", "question": "Сколько рублей?", "origin": "tg-7-10"}
+    previous_reply = {"update": 10, "text": "Сколько рублей?", "sent": True}
+
+    def setUp(self):
+        self.directory = Path(self.enterContext(TemporaryDirectory()))
+        self.sheets, self.telegram, self.model, self.critic = FakeGoogle(), Mock(), Mock(), Mock()
+        self.bot = Bot(self.telegram, self.sheets, self.model, self.directory, 7)
+        self.addCleanup(self.bot.db.close)
+        self.bot.agent_name = "Катрин"
+        self.bot.diary_replay_enabled = True
+        self.bot.rules = Mock()
+        self.bot.rules.read.return_value = ("fixture-rev", "Действующее правило Rich.", [["Моё правило."]])
+        self.bot.diary_audits = DiaryAudits(self.bot.db)
+        self.bot.diary_reviewer = DiaryReviewer(self.critic, "Review fixtures")
+        self.bot.put("question", self.previous_question)
+        self.bot.put("response", self.previous_reply)
+        self.model.plan.return_value = plan("record", events=[event("activity", action="Отжимание", quantity=13)])
+        self.critic.plan.return_value = {"verdict": "accept", "feedback": "", "reply": "Записала 13 отжиманий."}
+        self.telegram.message.side_effect = lambda chat, text: {"chat": {"id": chat}, "text": text, "message_id": 700}
+
+    def submit(self, text=None, number=41, user=7, **fields):
+        message = {"chat": {"id": user, "type": "private"}, "from": {"id": user},
+                   "message_id": number, "date": int(NOW.timestamp()), **fields}
+        if text is not None:
+            message["text"] = text
+        update = {"update_id": number, "message": message}
+        self.bot.receive([update])
+        self.bot.process_update(update)
+
+    def tearDown(self):
+        self.assertEqual(self.sheets.inbox, [])
+        self.assertEqual(self.sheets.events, [])
+        self.assertEqual(self.sheets.updates, [])
+        self.assertEqual(self.bot.get("question"), self.previous_question)
+        self.assertEqual(self.bot.get("response"), self.previous_reply)
+        for table in ("deferred_inbox", "diary_audits", "event_writes", "inbox_claims"):
+            self.assertEqual(self.bot.db.execute(f"SELECT count(*) FROM {table}").fetchone()[0], 0, table)
+        self.assertNotIn(self.source, "\n".join(self.bot.db.iterdump()))
+
+    def test_owner_text_uses_historical_clock_rules_and_review_without_journaling(self):
+        self.submit("/replay 2026-10-13 06:47\n" + self.source)
+        self.model.plan.assert_called_once()
+        rules, request = self.model.plan.call_args.args[:2]
+        self.assertIn("Действующее правило Rich.", rules)
+        self.assertIn("Моё правило.", rules)
+        self.assertEqual(request["text"], self.source)
+        self.assertEqual(request["sent_at_msk"], "2026-10-13T06:47:00+03:00")
+        self.assertEqual(request["received_at_msk"], request["sent_at_msk"])
+        self.assertIsNone(request.get("previous_question"))
+        self.assertTrue(any(action[0] == "Отжимание" for action in request["actions"]))
+        self.critic.plan.assert_called_once()
+        candidate = self.critic.plan.call_args.args[1]
+        self.assertEqual(candidate["text"], self.source)
+        row = candidate["planned_rows"][0]
+        self.assertEqual((row["quantity"], row["unit"]), (13, "повт."))
+        self.assertEqual((row["date"], row["time"]), ("13.10.2026", "06:47:00"))
+        self.assertTrue(row["time_defaulted"])
+        self.telegram.message.assert_called_once()
+        chat, result = self.telegram.message.call_args.args[:2]
+        self.assertEqual(chat, 7)
+        self.assertIn("учеб", result.lower())
+        self.assertIn("Проект ответа для обычной записи\n«Записала 13 отжиманий.»", result)
+        self.assertIn("Предложенные строки\n", result)
+        self.assertIn("Отжимание", result.split("Предложенные строки", 1)[1])
+
+    def test_rejected_plan_gets_no_retry_and_no_approved_result(self):
+        self.critic.plan.return_value = {"verdict": "revise", "feedback": "Внутренняя диагностическая подсказка.",
+                                        "issue": "quantity", "reply": ""}
+        self.submit("/replay 2026-10-13 06:47 " + self.source)
+        self.model.plan.assert_called_once()
+        self.critic.plan.assert_called_once()
+        self.telegram.message.assert_called_once()
+        text = self.telegram.message.call_args.args[1]
+        self.assertIn("учеб", text.lower())
+        self.assertNotIn("отжиман", text.lower())
+        self.assertIn("число и единицу", text)
+        self.assertNotIn("диагностическая", text)
+        self.assertNotIn("Проект ответа", text)
+
+    def test_ignore_shows_reviewer_approved_reply_and_classification(self):
+        self.model.plan.return_value = plan("ignore", message="Исходный черновик планировщика.")
+        self.critic.plan.return_value = {"verdict": "accept", "feedback": "",
+                                         "reply": "Поняла, это пожелание на будущее."}
+        self.submit("/replay 2026-10-13 06:47 Интересная мысль.")
+        result = self.telegram.message.call_args.args[1]
+        self.assertIn("Проект ответа для обычной записи\n«Поняла, это пожелание на будущее.»", result)
+        self.assertIn("без события", result)
+        self.assertNotIn("Исходный черновик", result)
+
+    def test_query_classification_cannot_start_a_real_diary_evidence_read(self):
+        self.model.plan.return_value = plan("query", message="Назови последние события.")
+        real_read = self.sheets.read
+
+        def read(area):
+            self.assertFalse(area.startswith(("'События'", "'Входящие'")), area)
+            return real_read(area)
+
+        self.sheets.read = read
+        self.submit("/replay 2026-10-13 06:47 Какие упражнения были вчера?")
+        self.model.plan.assert_called_once()
+        self.assertLessEqual(self.critic.plan.call_count, 1)
+        self.telegram.message.assert_called_once()
+        self.assertIn("учеб", self.telegram.message.call_args.args[1].lower())
+
+    def test_approved_clarification_does_not_replace_the_open_diary_question(self):
+        question = "Сколько минут длилась прогулка?"
+        self.model.plan.return_value = plan("clarify", message=question)
+        self.critic.plan.return_value = {"verdict": "accept", "feedback": "", "reply": question}
+        self.submit("/replay 2026-10-13 06:47 Гулял некоторое время.")
+        self.critic.plan.assert_called_once()
+        self.telegram.message.assert_called_once()
+        text = self.telegram.message.call_args.args[1]
+        self.assertIn("учеб", text.lower())
+        self.assertIn(question, text)
+
+    def test_captioned_photo_is_reviewed_in_memory_and_never_added_to_originals(self):
+        image = b"\xff\xd8\xffsynthetic-photo-content"
+        caption = "Учебное изображение."
+        self.telegram.media.return_value = image
+        self.submit(caption="/replay 2026-10-13 06:47 " + caption,
+                    photo=[{"file_id": "thumb", "file_size": 5}, {"file_id": "large", "file_size": len(image)}])
+        self.telegram.media.assert_called_once_with("large", len(image))
+        self.model.plan.assert_called_once()
+        self.critic.plan.assert_called_once()
+        for model in (self.model, self.critic):
+            self.assertEqual(model.plan.call_args.args[1]["text"], caption)
+            self.assertEqual(model.plan.call_args.args[-1], (image, "image/jpeg"))
+        self.assertIn("учеб", self.telegram.message.call_args.args[1].lower())
+        self.assertFalse(any(self.directory.rglob("*.jpg")))
+        for file in self.directory.iterdir():
+            if file.is_file():
+                self.assertNotIn(image, file.read_bytes())
+        self.assertNotIn(caption, "\n".join(self.bot.db.iterdump()))
+
+    def test_document_and_invalid_photo_do_not_reach_plan_or_reviewer(self):
+        caption = "/replay 2026-10-13 06:47"
+        self.submit(caption=caption, document={"file_id": "document", "mime_type": "image/jpeg"})
+        self.telegram.media.assert_not_called()
+        self.telegram.media.return_value = b"not a JPEG"
+        self.submit(number=42, caption=caption, photo=[{"file_id": "bad-photo", "file_size": 10}])
+        self.model.plan.assert_not_called()
+        self.critic.plan.assert_not_called()
+        self.assertFalse(any(self.directory.rglob("*.jpg")))
+
+    def test_invalid_date_missing_source_forward_and_other_sender_never_reach_models(self):
+        self.submit("/replay 2026-02-31 06:47 " + self.source)
+        self.submit("/replay 2026-10-13 06:47", number=42)
+        self.submit("/replay 2026-10-13 06:47 " + self.source, number=43, forward_origin={"type": "user"})
+        self.submit("/replay 2026-10-13 06:47 " + self.source, number=44, user=8)
+        self.submit("/replay 2026-10-13 06:47 " + self.source, number=45, **{"from": {"id": 8}})
+        self.submit("/replay 2026-10-13 06:47 " + self.source, number=46, chat={"id": -81, "type": "group"})
+        self.model.plan.assert_not_called()
+        self.critic.plan.assert_not_called()
+        self.bot.rules.read.assert_not_called()
+
+    def test_disabled_worker_does_not_treat_replay_as_a_regular_record(self):
+        self.bot.diary_replay_enabled = False
+        self.submit("/replay 2026-10-13 06:47 " + self.source)
+        self.model.plan.assert_not_called()
+        self.critic.plan.assert_not_called()
+        self.bot.rules.read.assert_not_called()
