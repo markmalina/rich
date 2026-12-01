@@ -11,7 +11,7 @@ import re
 
 from .group_face import GroupFace, HEADER, TITLE
 from .group_telegram import configured_groups, verify_group_chats
-from .onboarding import OAUTH_KEYS, PILOT_REQUIRED, PilotProvisioner, oauth_session
+from .onboarding import OAUTH_KEYS, PILOT_REQUIRED, PilotProvisioner, oauth_session, runtime_registry_id
 from .providers import ProviderError, Telegram
 
 BOT_USERNAME = "TRACKER_PILOT_BOT_USERNAME"
@@ -72,7 +72,7 @@ def check(env, forbid=None):
         telegram = Telegram(stack.enter_context(requests.Session()), env["TELEGRAM_BOT_TOKEN"])
         account = verify_telegram(telegram, env[BOT_USERNAME], inline=bool(groups), forbid=forbid)
         google = stack.enter_context(oauth_session(*(env[name] for name in OAUTH_KEYS)))
-        PilotProvisioner(google, env["TRACKER_PILOT_REGISTRY_ID"]).verify_registry(env[GOOGLE_EMAIL])
+        PilotProvisioner(google, runtime_registry_id(env, account["id"])).verify_registry(env[GOOGLE_EMAIL])
         verify_group_chats(telegram, account["id"], groups)
         for chat, group in groups.items():
             if group.face:

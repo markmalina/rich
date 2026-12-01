@@ -22,6 +22,20 @@ WRITE_REJECTED = {400, 401, 403, 429}
 OAUTH_KEYS = ("TRACKER_OAUTH_CLIENT_ID", "TRACKER_OAUTH_CLIENT_SECRET", "TRACKER_OAUTH_REFRESH_TOKEN")
 PILOT_REQUIRED = (*OAUTH_KEYS, "TRACKER_PILOT_REGISTRY_ID")
 FILE_ID = re.compile(r"[A-Za-z0-9_-]{1,200}")
+FACE_ROUTE = re.compile(
+    r"https://docs\.google\.com/spreadsheets/d/([A-Za-z0-9_-]{1,200})/edit"
+    r"(?:\?[^\s#]*)?(?:#gid=[0-9]+)?"
+)
+FACE_GID = re.compile(r"[?#&]gid=([0-9]{1,10})(?:[&#]|$)")
+
+
+def runtime_registry_id(env, bot_id):
+    target = env["TRACKER_PILOT_REGISTRY_ID"]
+    if target == "@katrin-volume":
+        from .katrin_preflight import read_registry
+
+        return read_registry(env.get("TRACKER_DATA_DIR"), bot_id, env["TRACKER_PILOT_GOOGLE_EMAIL"])
+    return target
 
 
 def verified_google_accounts(raw):
@@ -61,17 +75,18 @@ def oauth_session(client_id, client_secret, refresh_token):
 
 
 class PilotProvisioner:
-    def __init__(self, session, registry_id):
+    def __init__(self, session, registry_id, label="RX"):
         if not re.fullmatch(r"[A-Za-z0-9_-]+", registry_id):
             raise ProviderError("RX pilot", "invalid registry ID")
         self.session = session
         self.registry_id = registry_id
+        self.label = label
         self.registry = Sheets(registry_id, session=session)
 
     def google(self, method, url, **kwargs):
         return request(self.session, "Google pilot", method, url, timeout=30, **kwargs).json()
 
-    def base_metadata(self, file_id):
+    def base_metadata(self, file_id, *, require_edit=True):
         if not FILE_ID.fullmatch(file_id):
             raise ProviderError("RX pilot", "invalid spreadsheet ID")
         url = f"{DRIVE_URL}/{file_id}"
@@ -79,7 +94,8 @@ class PilotProvisioner:
             "fields": "id,mimeType,ownedByMe,owners(emailAddress),trashed,capabilities(canEdit),appProperties",
         })
         if (metadata.get("id") != file_id or metadata.get("mimeType") != SHEET_MIME
-                or metadata.get("trashed") is not False or metadata.get("capabilities", {}).get("canEdit") is not True):
+                or metadata.get("trashed") is not False
+                or (require_edit and metadata.get("capabilities", {}).get("canEdit") is not True)):
             raise ProviderError("RX pilot", "spreadsheet unavailable")
         return url, metadata
 
@@ -92,31 +108,99 @@ class PilotProvisioner:
         return Sheets(file_id, session=self.session)
 
     def share_managed_base(self, state, email):
-        url, metadata = self.base_metadata(state["base"])
-        if (not state.get("ready") or metadata.get("ownedByMe") is not True
-                or metadata.get("appProperties", {}).get("rxPilot") != state["key"] + "-base"):
-            raise ProviderError("RX pilot", "managed base ownership not verified")
+        self.share_managed_file(state, email, "base", "writer")
+
+    def share_managed_file(self, state, email, kind, role):
+        if not state.get("ready") or not state.get(kind) or not state.get("key"):
+            raise ProviderError("RX pilot", "managed file not ready")
+        url, metadata = self.base_metadata(state[kind])
+        if (metadata.get("ownedByMe") is not True
+                or metadata.get("appProperties", {}).get("rxPilot") != state["key"] + "-" + kind):
+            raise ProviderError("RX pilot", "managed file ownership not verified")
         url += "/permissions"
+        sufficient = {"writer"} if role == "writer" else {"reader", "commenter", "writer"}
 
         def check():
             result = self.google("GET", url, params={
-                "fields": "nextPageToken,permissions(type,role,emailAddress,deleted)", "pageSize": 100,
+                "fields": "nextPageToken,permissions(id,type,role,emailAddress,deleted)", "pageSize": 100,
             })
             permissions = [item for item in result.get("permissions", []) if not item.get("deleted")]
-            if result.get("nextPageToken") or any(
-                item.get("type") != "user" or
-                (item.get("role") != "owner" and item.get("emailAddress", "").casefold() != email)
-                for item in permissions
-            ):
+            others = [item for item in permissions if item.get("role") != "owner"]
+            if (result.get("nextPageToken") or sum(item.get("role") == "owner" for item in permissions) != 1
+                    or any(item.get("type") != "user" for item in permissions)
+                    or len(others) > 1 or any(item.get("emailAddress", "").casefold() != email for item in others)):
                 raise ProviderError("RX pilot", "unexpected sharing configuration")
-            return any(item.get("emailAddress", "").casefold() == email and item.get("role") == "writer"
-                       for item in permissions)
+            return others[0] if others else {}
 
-        if not check():
+        grant = check()
+        if grant.get("role") in sufficient:
+            return
+        if not grant:
             self.google("POST", url, params={"fields": "id", "sendNotificationEmail": "false"},
-                        json={"type": "user", "role": "writer", "emailAddress": email})
-            if not check():
-                raise ProviderError("RX pilot", "Google writer access not confirmed")
+                        json={"type": "user", "role": role, "emailAddress": email})
+        elif grant.get("role") in {"reader", "commenter"} and FILE_ID.fullmatch(grant.get("id", "")):
+            self.google("PATCH", url + "/" + grant["id"], params={"fields": "id"}, json={"role": role})
+        else:
+            raise ProviderError("RX pilot", "unexpected sharing configuration")
+        if check().get("role") not in sufficient:
+            raise ProviderError("RX pilot", "Google access not confirmed")
+
+    def personal_faces(self, state, email):
+        if not state.get("external"):
+            self.share_managed_file(state, email, "face", "reader")
+            return [f"https://docs.google.com/spreadsheets/d/{state['face']}/edit"]
+
+        base = self.external_base(state["base"], email)
+        routes = base.read("'Faces'!A:B")
+        if not routes or routes[0] != ["Face", "Таблица назначения"]:
+            raise ProviderError("RX pilot", "unsupported Face routes")
+        links = []
+        for row in routes[1:]:
+            if len(row) < 2 or not isinstance(row[0], str) or not row[0].strip() or not isinstance(row[1], str):
+                continue
+            target, tab = FACE_ROUTE.fullmatch(row[1]), FACE_GID.search(row[1])
+            if not target or not tab or target[1] in {base.spreadsheet_id, self.registry_id}:
+                continue
+            face_id, gid = target[1], int(tab[1])
+            try:
+                allowed = self.external_face_access(base.spreadsheet_id, face_id, gid, email)
+                if allowed:
+                    resource = self.google("GET", f"{SHEETS_URL}/{face_id}", params={
+                        "fields": "spreadsheetId,properties(title),sheets(properties(sheetId,title))",
+                    })
+                    allowed = (resource.get("spreadsheetId") == face_id
+                               and resource.get("properties", {}).get("title") == row[0].strip()
+                               and [tab.get("properties", {}) for tab in resource.get("sheets", [])]
+                               == [{"sheetId": gid, "title": "События"}])
+            except ProviderError as error:
+                if error.status not in {403, 404}:
+                    raise
+                allowed = False
+            if allowed:
+                link = f"https://docs.google.com/spreadsheets/d/{face_id}/edit#gid={gid}"
+                if link not in links:
+                    links.append(link)
+        return links
+
+    def external_face_access(self, base_id, face_id, gid, email):
+        url, metadata = self.base_metadata(face_id, require_edit=False)
+        owners = metadata.get("owners", [])
+        if len(owners) == 1 and owners[0].get("emailAddress", "").casefold() == email:
+            return True
+        pairs = self.registry.read(REGISTRY)
+        if not pairs or pairs[0] != REGISTRY_HEADERS:
+            raise ProviderError("RX pilot", "unsupported registry schema")
+        matches = [row for row in pairs[1:] if any(value in {base_id, face_id} for value in row[:2])]
+        if matches != [[base_id, face_id, gid]]:
+            return False
+        access = self.google("GET", url + "/permissions", params={
+            "fields": "nextPageToken,permissions(type,role,emailAddress,deleted)", "pageSize": 100,
+        })
+        return not access.get("nextPageToken") and any(
+            item.get("type") == "user" and not item.get("deleted")
+            and item.get("emailAddress", "").casefold() == email
+            and item.get("role") in {"reader", "commenter", "writer"} for item in access.get("permissions", [])
+        )
 
     def verify_registry(self, expected_email):
         account = self.google("GET", DRIVE_ABOUT_URL, params={"fields": "user(emailAddress)"})
@@ -138,18 +222,19 @@ class PilotProvisioner:
 
     def provision(self, state, save):
         if state is None:
-            state = {"key": uuid4().hex}
+            state = {"key": uuid4().hex, "label": self.label}
             save(state)
         if not state.get("ready"):
             registry = self.registry.read(REGISTRY)
             if not registry or registry[0] != REGISTRY_HEADERS:
                 raise ProviderError("RX pilot", "unsupported registry schema")
+            label = state.get("label", "RX")
             face_id = self.file(state, save, "face")
-            face_gid = self.setup(face_id, "Face · RX", face=True)
+            face_gid = self.setup(face_id, f"Face · {label}", face=True)
             base_id = self.file(state, save, "base")
-            self.setup(base_id, "БАЗА · RX")
+            self.setup(base_id, f"БАЗА · {label}")
             base = Sheets(base_id, session=self.session)
-            route = ["Face · RX", f"https://docs.google.com/spreadsheets/d/{face_id}/edit#gid={face_gid}",
+            route = [f"Face · {label}", f"https://docs.google.com/spreadsheets/d/{face_id}/edit#gid={face_gid}",
                      True, True, True, True, True, True]
             if base.read("'Faces'!A2:H2") != [route]:
                 base.update("'Faces'!A2:H2", [route])
@@ -183,7 +268,7 @@ class PilotProvisioner:
             save(state)
             try:
                 result = self.google("POST", DRIVE_URL, params={"fields": "id"}, json={
-                    "name": "Face · RX" if role == "face" else "БАЗА · RX",
+                    "name": ("Face" if role == "face" else "БАЗА") + " · " + state.get("label", "RX"),
                     "mimeType": SHEET_MIME, "appProperties": {"rxPilot": tag},
                 })
             except ProviderError as error:

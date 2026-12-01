@@ -11,12 +11,12 @@ const source = fs.readFileSync(path.join(__dirname, 'sheets-bridge.gs'), 'utf8')
 const token = 'a'.repeat(64);
 const id = 'test-sheet';
 
-function fixture(bound) {
+function fixture(bound, readValues = [['verified']]) {
   const calls = [];
   const values = {
     get(...args) {
       calls.push(['read', ...args]);
-      return {values: [['verified']]};
+      return {values: readValues};
     },
     append(...args) {
       calls.push(['append', ...args]);
@@ -74,4 +74,15 @@ test('writes as literal data and rejects a write to the header', () => {
   assert.deepEqual(post({operation: 'update', range: "'Входящие'!F2", rows: [['transcript']]}),
                    {updated_rows: 1});
   assert.equal(calls[1][4].valueInputOption, 'RAW');
+});
+
+
+test('reads typed practice decisions without exposing ordinary personal input', () => {
+  const practice = [['rich-practice-' + 'b'.repeat(32), 45601, 'Rich · практика v1', '{}']];
+  const range = "'Входящие'!A12:D12";
+  assert.deepEqual(fixture(undefined, practice).post({range}), {values: practice});
+  assert.deepEqual(fixture(undefined, [['tg-7-8', 45601, 'Telegram', 'test']]).post({range}),
+                   {error: 'unsupported operation'});
+  assert.deepEqual(fixture(undefined, practice).post({range: "'Входящие'!A12:D16"}),
+                   {error: 'unsupported operation'});
 });

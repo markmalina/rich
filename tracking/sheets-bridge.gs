@@ -45,6 +45,15 @@ function rxAuthorized_(candidate, token) {
 function rxValues_(body, spreadsheet) {
   const range = body.range;
   if (typeof range !== 'string') return {error: 'unsupported operation'};
+  // Return a single typed practice decision only. Ordinary private input stays unavailable here.
+  const practice = /^'Входящие'!A([2-9]|[1-9][0-9]{1,6}):D\1$/.exec(range);
+  if (body.operation === 'read' && practice) {
+    const result = Sheets.Spreadsheets.Values.get(spreadsheet, range, {valueRenderOption: 'UNFORMATTED_VALUE'});
+    const rows = result.values || [];
+    if (rows.length === 1 && /^rich-practice-[a-f0-9]{32}$/.test(rows[0][0]) &&
+        rows[0][2] === 'Rich · практика v1') return {values: rows};
+    return {error: 'unsupported operation'};
+  }
   if (body.operation === 'read' && (RX_READ.has(range) || /^'Входящие'![FI](?:[2-9]|[1-9][0-9]{1,6})$/.test(range))) {
     const result = Sheets.Spreadsheets.Values.get(spreadsheet, range, {valueRenderOption: 'UNFORMATTED_VALUE'});
     return {values: result.values || []};
