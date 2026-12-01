@@ -13,7 +13,7 @@ import re
 from threading import Event
 
 from . import katrin_preflight, main as worker
-from .diary_review import DiaryReviewer
+from .diary_review import DiaryAudits, DiaryReviewer
 from .onboarding import OAUTH_KEYS
 from .pilot_check import BOT_USERNAME, GOOGLE_EMAIL, KATRIN_TOKEN, KATRIN_USERNAMES, verify_telegram
 from .providers import Model, ProviderError, ScriptSheets, Telegram, TelegramAccessRevoked, TelegramPollConflict
@@ -321,6 +321,9 @@ def run_personal_route(env, mode):
                     review_model = Model(session, env["OPENAI_API_KEY"], "gpt-5.4-nano", "gpt-transcribe", "ru")
                     review_prompt = (worker.ROOT / "tracking" / "diary-review-prompt.md").read_text(encoding="utf-8")
                     bot.diary_reviewer = DiaryReviewer(review_model, review_prompt)
+                    bot.diary_audits = DiaryAudits(bot.db)
+                    event_rules = (worker.ROOT / "tracking" / "event-rules.md").read_text(encoding="utf-8")
+                    bot.instructions = event_rules + "\n\n" + bot.instructions
                     bot.bind_telegram_sources(account["id"], "bot")
                     destination = [int(profile), target]
                     if bot.get("personal_destination", destination) != destination:

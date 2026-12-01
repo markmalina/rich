@@ -155,6 +155,10 @@ class EventWrites:
         with self.db:
             self.db.execute("DELETE FROM event_writes WHERE user = ? AND origin = ?", (user, origin))
 
+    def finish_update(self, user, update_id):
+        with self.db:
+            self.db.execute("DELETE FROM event_writes WHERE user = ? AND update_id = ?", (user, update_id))
+
     def advance(self, batch, sheets, *, verify_existing=False):
         if sheets.spreadsheet_id != batch.spreadsheet:
             raise ProviderError("Запись RX", "назначение изменилось")

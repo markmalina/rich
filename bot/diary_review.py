@@ -1,9 +1,12 @@
 # SPDX-FileCopyrightText: 2026 System Rich contributors
 # SPDX-License-Identifier: AGPL-3.0-only
 
-"""Review the private diary plan before allowing it to write or reply."""
+"""Private diary review and the durable state of the delivery audit."""
+
+import json
 
 from .ledger import strict_object, value_at
+from .providers import ProviderError
 
 
 REVIEW_SCHEMA = strict_object({
@@ -18,26 +21,95 @@ class DiaryReviewer:
         self.model = model
         self.instructions = instructions
 
-    def review(self, request, plan, decision, batch, draft, actions):
-        rows = []
-        if batch is not None:
-            for row in batch.rows:
-                date, clock, summary, action, quantity, unit, duration, met, _, weight, _, event_id, resource, account, party = row
-                rows.append({
-                    "date": date, "time": clock, "time_defaulted": f"|{event_id}|" in batch.fallback,
-                    "summary": summary, "action": action, "category": value_at(actions.get(action, []), 1),
-                    "quantity": quantity, "unit": unit, "duration_minutes": duration, "met": met,
-                    "body_weight_kg": weight, "resource": resource, "account": account, "party": party,
-                })
+    @staticmethod
+    def describe(rows, actions, fallback):
+        details = []
+        for row in rows:
+            date, clock, summary, action, quantity, unit, duration, met, _, weight, _, event_id, resource, account, party = (
+                value_at(row, index) for index in range(15)
+            )
+            details.append({
+                "date": date, "time": clock, "time_defaulted": f"|{event_id}|" in fallback,
+                "summary": summary, "action": action, "category": value_at(actions.get(action, []), 1),
+                "quantity": quantity, "unit": unit, "duration_minutes": duration, "met": met,
+                "body_weight_kg": weight, "resource": resource, "account": account, "party": party,
+            })
+        return details
+
+    def review(self, request, plan, decision, batch, draft, actions, rules=""):
         previous = request.get("previous_question")
         continuation = ({"text": previous["text"], "question": previous["question"]}
                         if previous and plan["continues"] else None)
-        candidate = self.model.plan(self.instructions, {
+        source = {
             "assistant": request["assistant"], "text": request["text"], "transcript": request["transcript"],
             "sent_at_msk": request["sent_at_msk"], "extracted_attachment": plan.get("extracted"),
-            "continuation": continuation, "decision": decision, "proposed_reply": draft, "planned_rows": rows,
-        }, REVIEW_SCHEMA)
+            "continuation": continuation,
+        }
+        candidate = self.check(rules, {
+            **source, "phase": "before_write", "decision": decision, "proposed_reply": draft,
+            "planned_rows": self.describe(batch.rows, actions, batch.fallback) if batch else [],
+        })
         reply = candidate["reply"].strip()
         if candidate["verdict"] == "accept" and 0 < len(reply) <= 3600:
             return reply, ""
-        return "", candidate["feedback"][:1000] or "Сверь все факты с исходным сообщением и уточни черновик."
+        return "", self.feedback(candidate)
+
+    def delivery(self, job, actual, receipt):
+        request = job["request"]
+        previous = request.get("previous_question")
+        continuation = ({"text": previous["text"], "question": previous["question"]}
+                        if previous and job["continues"] else None)
+        batch = job["batch"] or {}
+        fallback = batch.get("fallback", "")
+        verdict = self.check(job["rules"], {
+            "phase": "after_delivery", "assistant": request["assistant"], "text": request["text"],
+            "transcript": request["transcript"], "sent_at_msk": request["sent_at_msk"],
+            "extracted_attachment": job["extracted"], "continuation": continuation,
+            "decision": job["decision"], "approved_reply": job["draft"], "query_result": job.get("query_result", ""),
+            "telegram_text": receipt["text"],
+            "planned_rows": self.describe(batch.get("rows", []), job["actions"], fallback),
+            "stored_rows": self.describe(actual, job["actions"], fallback),
+        })
+        if verdict["verdict"] == "accept":
+            return ""
+        return self.feedback(verdict)
+
+    def check(self, rules, payload):
+        answer = self.model.plan(self.instructions + "\n\n## Действующие правила\n\n" + rules,
+                                 payload, REVIEW_SCHEMA)
+        if (answer.get("verdict") not in {"accept", "revise"} or not isinstance(answer.get("reply"), str)
+                or not isinstance(answer.get("feedback"), str)):
+            raise ProviderError("OpenAI", "invalid review")
+        return answer
+
+    @staticmethod
+    def feedback(candidate):
+        return candidate["feedback"][:1000] or "Сверь все факты с исходным сообщением и уточни черновик."
+
+
+class DiaryAudits:
+    def __init__(self, db):
+        self.db = db
+        with db:
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS diary_audits (
+                    update_id INTEGER PRIMARY KEY, phase TEXT NOT NULL, data TEXT NOT NULL
+                )
+            """)
+
+    def get(self, update_id):
+        row = self.db.execute("SELECT phase, data FROM diary_audits WHERE update_id = ?", (update_id,)).fetchone()
+        return (row[0], json.loads(row[1])) if row else None
+
+    def save(self, update_id, phase, job):
+        with self.db:
+            self.db.execute("""
+                INSERT INTO diary_audits VALUES (?, ?, ?)
+                ON CONFLICT(update_id) DO UPDATE SET phase = excluded.phase, data = excluded.data
+            """, (update_id, phase, json.dumps(job)))
+
+    def pending(self, offset):
+        return [(update_id, phase, json.loads(data)) for update_id, phase, data in self.db.execute("""
+            SELECT update_id, phase, data FROM diary_audits
+            WHERE update_id < ? AND phase IN ('ready', 'sent', 'repair', 'sending', 'alert') ORDER BY update_id LIMIT 2
+        """, (offset,)).fetchall()]

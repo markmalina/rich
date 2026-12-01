@@ -11,12 +11,12 @@ const source = fs.readFileSync(path.join(__dirname, 'sheets-bridge.gs'), 'utf8')
 const token = 'a'.repeat(64);
 const id = 'test-sheet';
 
-function fixture(bound, readValues = [['verified']]) {
+function fixture(bound, readValues = [['verified']], titles = ['Входящие', 'События']) {
   const calls = [];
   const values = {
     get(...args) {
       calls.push(['read', ...args]);
-      return {values: readValues};
+      return {values: Array.isArray(readValues) ? readValues : readValues[args[1]]};
     },
     append(...args) {
       calls.push(['append', ...args]);
@@ -28,7 +28,12 @@ function fixture(bound, readValues = [['verified']]) {
   };
   const properties = {RX_BRIDGE_TOKEN: token, RX_SPREADSHEET_ID: id, RX_BOUND_SPREADSHEET_IDS: bound};
   const context = vm.createContext({
-    Sheets: {Spreadsheets: {Values: values}},
+    Sheets: {Spreadsheets: {
+      Values: values,
+      get: () => ({sheets: titles.map((title, sheetId) => ({properties: {title, sheetId}}))}),
+      batchUpdate: (...args) => calls.push(['batch', ...args]),
+    }},
+    LockService: {getScriptLock: () => ({waitLock() {}, releaseLock() {}})},
     PropertiesService: {getScriptProperties: () => ({getProperty: name => properties[name]})},
     ContentService: {
       MimeType: {JSON: 'json'},
@@ -85,4 +90,48 @@ test('reads typed practice decisions without exposing ordinary personal input', 
                    {error: 'unsupported operation'});
   assert.deepEqual(fixture(undefined, practice).post({range: "'Входящие'!A12:D16"}),
                    {error: 'unsupported operation'});
+});
+
+
+test('reads only the bounded manifest range when the tab exists', () => {
+  const range = "'Манифест'!A1:D50";
+  const request = {operation: 'manifest', range};
+  const {post, calls} = fixture(undefined, {[range]: [['Один пункт']]}, ['Манифест']);
+  assert.deepEqual(post(request), {values: [['Один пункт']]});
+  assert.equal(calls[0][2], range);
+  assert.deepEqual(post({...request, range: "'Манифест'!A1:D51"}), {error: 'unsupported operation'});
+  assert.deepEqual(fixture().post(request), {values: []});
+});
+
+test('repairs only the witnessed private source atomically and preserves unrelated rows', () => {
+  const origin = 'tg-7-41';
+  const event = (id, quantity, source = origin) => [
+    '', '', '=1+1', 'Отжимание', quantity, 'раз', '', '', source, '', '', source + '-e' + id, '', '', '',
+  ];
+  const before = [event(1, 10)];
+  const after = [event(1, 15), event(2, 1)];
+  const range = "'События'!A:O";
+  const operation = 'replace_diary_events';
+  const request = {operation, range, rows: {origin, before, after, fallback: 'уточнено'}};
+  const data = {"'Входящие'!A2:A": [['tg-7-40'], [origin]],
+                "'События'!A2:O": [event(1, 3, 'tg-7-40'), ...before, event(1, 9, 'tg-7-42')]};
+  const {post, calls} = fixture(undefined, data);
+  assert.deepEqual(post(request), {updated_rows: 2});
+  const requests = calls.find(call => call[0] === 'batch')[1].requests;
+  assert.equal(requests.length, 3);
+  assert.equal(requests[0].updateCells.start.rowIndex, 2);
+  assert.equal(requests[0].updateCells.rows[0].values[2].userEnteredValue.stringValue, '=1+1');
+  assert.equal(requests[0].updateCells.rows[0].values[4].userEnteredValue.numberValue, 15);
+  assert.equal(requests[1].appendCells.rows.length, 1);
+  assert.equal(requests[2].updateCells.start.columnIndex, 6);
+  assert.equal(requests[2].updateCells.start.rowIndex, 2);
+  assert.deepEqual(post({...request, rows: {...request.rows, before: [event(1, 14)]}}), {error: 'conflict'});
+  assert.deepEqual(post({...request, rows: {...request.rows, after: [event(1, 1, 'tg-7-40')]}}), {error: 'bad request'});
+  assert.equal(calls.filter(call => call[0] === 'batch').length, 1);
+  data["'События'!A2:O"] = [...after];
+  assert.deepEqual(post(request), {updated_rows: 2});
+  assert.equal(calls.filter(call => call[0] === 'batch').length, 1);
+  const remove = {...request, rows: {...request.rows, before: after, after: []}};
+  assert.deepEqual(post(remove), {updated_rows: 0});
+  assert.equal(calls.filter(call => call[0] === 'batch').length, 2);
 });
