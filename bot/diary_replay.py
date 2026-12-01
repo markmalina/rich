@@ -1,0 +1,137 @@
+# SPDX-FileCopyrightText: 2026 System Rich contributors
+# SPDX-License-Identifier: AGPL-3.0-only
+
+"""Private, stateless preview of a historical diary input."""
+
+import datetime as dt
+import re
+
+from .ledger import MOSCOW, PLAN_SCHEMA, action_catalog
+from .providers import ProviderError, RecipientUnavailable, TelegramAccessRevoked, TelegramFloodWait, TelegramPollConflict
+from .receipt_table import RECEIPT_PLAN_SCHEMA, plain_receipt, table_for_receipt
+
+
+COMMAND = re.compile(r"^/replay\b", re.IGNORECASE)
+REQUEST = re.compile(r"/replay(?:@KatrinMalinBot)?\s+([0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2})(?:\s+(.+))?",
+                     re.IGNORECASE | re.DOTALL)
+TITLE = "Учебный разбор · БАЗА без изменений"
+HELP = "Пришли /replay ГГГГ-ММ-ДД ЧЧ:ММ и исходный текст. Для одного фото укажи команду и время в подписи. Время московское."
+
+
+def command(message):
+    return COMMAND.match((message.get("text") or message.get("caption") or "").lstrip()) is not None
+
+
+def transport_update(update):
+    """Retain a routable marker, never the source, media identifiers or quoted private text."""
+    message = update["message"]
+    if command(message):
+        return {"update_id": update["update_id"], "message": {
+            "message_id": message["message_id"], "date": message["date"], "text": "/replay",
+            "chat": {"id": message["chat"]["id"], "type": message["chat"]["type"]},
+            "from": {"id": message["from"]["id"]}, "replay_interrupted": True,
+        }}
+    reply = message.get("reply_to_message") or {}
+    if command(reply) or (reply.get("from", {}).get("is_bot") and (reply.get("text") or "").startswith(TITLE)):
+        # The quoted request and any selected Telegram quote are private too.
+        return {**update, "message": {k: v for k, v in message.items() if k not in {"reply_to_message", "quote"}}}
+    return update
+
+
+def rows_preview(batch):
+    lines = []
+    for row in batch.rows:
+        date, clock, summary, action, quantity, unit, duration = row[:7]
+        basis = " (время сообщения)" if f"|{row[11]}|" in batch.fallback else ""
+        details = [f"{date} {clock}{basis}", str(action)]
+        if summary != action and summary:
+            details.append(str(summary))
+        if quantity != "":
+            details.append(f"{quantity} {unit}".strip())
+        if duration != "":
+            details.append(f"{duration} мин")
+        lines.append(" · ".join(details))
+    return "\n".join(lines)
+
+
+def preview(bot, message, update_id):
+    raw = (message.get("text") or message.get("caption") or "").strip()
+    if message.get("replay_interrupted"):
+        return "Обработка была прервана. Отправь учебную команду ещё раз."
+    if any(field in message for field in ("forward_origin", "forward_date", "via_bot", "sender_chat",
+                                          "media_group_id", "external_reply", "quote", "reply_to_message")):
+        return "Отправь пример отдельным сообщением от своего имени."
+    match = REQUEST.fullmatch(raw)
+    if not match:
+        return HELP
+    try:
+        stamp = dt.datetime.strptime(match[1], "%Y-%m-%d %H:%M").replace(tzinfo=MOSCOW)
+    except ValueError:
+        return HELP
+    if stamp.year < 1900 or stamp > dt.datetime.fromtimestamp(message["date"], MOSCOW):
+        return "Укажи историческое время сообщения по Москве."
+    text = match[2] or ""
+    if not message.get("photo") and (not text or not message.get("text")):
+        return HELP
+    if not bot.sheets or not bot.diary_reviewer or not bot.model:
+        return "Модели или личная БАЗА сейчас недоступны."
+    image = None
+    if photos := message.get("photo"):
+        photo = photos[-1]
+        data = bot.telegram.media(photo["file_id"], photo.get("file_size"))
+        if not data.startswith(b"\xff\xd8\xff"):
+            return "Формат фотографии не подтверждён."
+        image = (data, "image/jpeg")
+
+    revision, instructions = bot.diary_instructions()
+    actions = action_catalog(bot.sheets.read("'Действия'!A2:G"))
+    payload = {
+        "channel": "private", "assistant": bot.agent_name, "text": text, "transcript": "",
+        "has_image": bool(image), "sent_at_msk": stamp.isoformat(), "received_at_msk": stamp.isoformat(),
+        "previous_question": None, "actions": [[key, *row[1:3]] for key, row in actions.items()],
+    }
+    if bot.allow_model():
+        return "Планировщик сейчас недоступен."
+    plan = bot.model.plan(instructions, payload, RECEIPT_PLAN_SCHEMA if image else PLAN_SCHEMA, image)
+    if plan["decision"] == "query":
+        return "Распознан вопрос к БАЗЕ. Поиск по рабочим записям в учебном режиме отключён."
+    if plan["decision"] not in {"record", "clarify", "ignore"}:
+        return "Решение планировщика не распознано."
+    # prepare_plan only constructs rows for these decisions. No staging, audit or delivery state.
+    batch, draft, _, decision = bot.prepare_plan(
+        update_id, bot.owner, plan, "replay", stamp, stamp, text, plan.get("extracted") or "",
+        actions, None, revision)
+    table = table_for_receipt(plan, decision, batch) if image else None
+    if bot.allow_model():
+        return "Проверяющая модель сейчас недоступна."
+    reply, feedback = bot.diary_reviewer.review(payload, plan, decision, batch, draft, actions, instructions,
+                                               image=image, receipt_table=table)
+    if feedback:
+        return "Проверяющая модель отклонила предложенный разбор."
+    if batch:
+        body = "Предложенные строки\n" + rows_preview(batch)
+    elif decision == "clarify":
+        body = "Уточнение\n" + reply
+    else:
+        body = "Сообщение без события."
+    return plain_receipt(body, table) if table else body
+
+
+def respond(bot, update):
+    message = update["message"]
+    chat = message.get("chat", {})
+    author = message.get("from", {})
+    if not (bot.diary_replay_enabled and chat.get("type") == "private"
+            and type(chat.get("id")) is int and chat["id"] == bot.owner
+            and type(author.get("id")) is int and author["id"] == bot.owner and not author.get("is_bot")):
+        return
+    try:
+        body = preview(bot, message, update["update_id"])
+    except (TelegramAccessRevoked, TelegramPollConflict, TelegramFloodWait, RecipientUnavailable):
+        raise
+    except (ProviderError, ValueError, OverflowError, TypeError, KeyError, OSError):
+        # Model or media errors can contain private text. Keep them out of cards and logs.
+        body = "Не удалось получить подтверждённый разбор."
+    if len(body) > 3700:
+        body = body[:3600] + "\n… Показана часть результата."
+    bot.telegram.message(bot.owner, TITLE + "\n" + body)
