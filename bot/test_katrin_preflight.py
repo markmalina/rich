@@ -59,6 +59,24 @@ class KatrinPreflightTest(unittest.TestCase):
         registry.assert_called_once()
         create.assert_not_called()
 
+    def test_bridge_checks_only_expected_workbook_headers_even_if_oauth_uses_another_account(self):
+        self.env.update(KATRIN_PRECHECK_BRIDGE_URL="configured-url", KATRIN_PRECHECK_BRIDGE_TOKEN=self.secret)
+        self.enterContext(patch.object(k, "account", side_effect=k.CheckFailed("unexpected_account")))
+        bridge = self.enterContext(patch.object(k, "ScriptSheets"))
+        sheets = bridge.return_value
+        sheets.read.side_effect = [[k.INBOX_HEADERS], [["ID входящего"]], [[k.REVISION_HEADER]],
+                                   [["Версия схемы", k.SCHEMA]]]
+        report, ok = k.run("inspect", self.env)
+        self.assertFalse(ok)
+        self.assertEqual(report["workbook_bridge"]["status"], "ok")
+        self.assertEqual(report["workbook"]["status"], "blocked")
+        bridge.assert_called_once()
+        self.assertEqual(bridge.call_args.args[1:], ("configured-url", self.secret, "sensitive-base"))
+        self.assertEqual([call.args[0] for call in sheets.read.call_args_list],
+                         ["'Входящие'!A1:H1", "'События'!I1", "'Входящие'!I1", k.RULE_TAB])
+        self.assertFalse(sheets.append.called or sheets.update.called)
+        self.assertNotIn(self.secret, json.dumps(report))
+
     def test_group_requires_the_exact_chat_and_self_admin_in_a_private_supergroup(self):
         chat = {"id": -123, "type": "group", "title": "Друзья"}
         member = {"user": {"id": 391}, "status": "member"}
