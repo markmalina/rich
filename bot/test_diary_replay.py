@@ -8,6 +8,7 @@ from unittest.mock import Mock
 
 from .diary_review import DiaryAudits, DiaryReviewer
 from .main import Bot
+from .providers import ProviderError, TelegramFloodWait
 from .test_intake_guards import plan
 from .test_tracker import FakeGoogle, NOW, event
 
@@ -20,6 +21,19 @@ class DiaryReplayTest(unittest.TestCase):
     def setUp(self):
         self.directory = Path(self.enterContext(TemporaryDirectory()))
         self.sheets, self.telegram, self.model, self.critic = FakeGoogle(), Mock(), Mock(), Mock()
+        self.open_bot()
+        self.bot.put("question", self.previous_question)
+        self.bot.put("response", self.previous_reply)
+        self.model.plan.return_value = plan("record", events=[event("activity", action="Отжимание", quantity=13)])
+        self.critic.plan.return_value = {"verdict": "accept", "feedback": "", "reply": "Записала 13 отжиманий."}
+        self.telegram.message.side_effect = self.receipt
+
+    @staticmethod
+    def receipt(chat, text, *, reply_to_message_id):
+        return {"chat": {"id": chat}, "text": text, "message_id": 700,
+                "reply_to_message": {"message_id": reply_to_message_id}}
+
+    def open_bot(self):
         self.bot = Bot(self.telegram, self.sheets, self.model, self.directory, 7)
         self.addCleanup(self.bot.db.close)
         self.bot.agent_name = "Катрин"
@@ -28,11 +42,7 @@ class DiaryReplayTest(unittest.TestCase):
         self.bot.rules.read.return_value = ("fixture-rev", "Действующее правило Rich.", [["Моё правило."]])
         self.bot.diary_audits = DiaryAudits(self.bot.db)
         self.bot.diary_reviewer = DiaryReviewer(self.critic, "Review fixtures")
-        self.bot.put("question", self.previous_question)
-        self.bot.put("response", self.previous_reply)
-        self.model.plan.return_value = plan("record", events=[event("activity", action="Отжимание", quantity=13)])
-        self.critic.plan.return_value = {"verdict": "accept", "feedback": "", "reply": "Записала 13 отжиманий."}
-        self.telegram.message.side_effect = lambda chat, text: {"chat": {"id": chat}, "text": text, "message_id": 700}
+
 
     def submit(self, text=None, number=41, user=7, **fields):
         message = {"chat": {"id": user, "type": "private"}, "from": {"id": user},
@@ -147,6 +157,82 @@ class DiaryReplayTest(unittest.TestCase):
             if file.is_file():
                 self.assertNotIn(image, file.read_bytes())
         self.assertNotIn(caption, "\n".join(self.bot.db.iterdump()))
+
+    def test_rejected_send_reuses_reviewed_text_without_another_model_call(self):
+        for number, rejection in [(51, TelegramFloodWait(3)), (52, ProviderError("Telegram", 429))]:
+            with self.subTest(error=type(rejection).__name__):
+                self.telegram.message.reset_mock()
+                self.model.plan.reset_mock()
+                self.critic.plan.reset_mock()
+                command = "/replay 2026-10-13 06:47 " + self.source
+                self.telegram.message.side_effect = rejection
+                with self.assertRaises(ProviderError):
+                    self.submit(command, number=number, message_id=900 + number)
+                self.model.plan.assert_called_once()
+                self.critic.plan.assert_called_once()
+                self.telegram.message.side_effect = self.receipt
+                self.submit(command, number=number, message_id=900 + number)
+                self.model.plan.assert_called_once()
+                self.critic.plan.assert_called_once()
+                self.assertEqual(self.telegram.message.call_count, 2)
+                first, second = self.telegram.message.call_args_list
+                self.assertEqual(first, second)
+                self.assertEqual(second.kwargs["reply_to_message_id"], 900 + number)
+                self.assertIn("Проект ответа для обычной записи", second.args[1])
+                self.assertNotIn(second.args[1], "\n".join(self.bot.db.iterdump()))
+
+    def test_two_update_envelopes_for_one_source_get_only_one_answer(self):
+        command = "/replay 2026-10-13 06:47 " + self.source
+        self.submit(command, number=81, message_id=120)
+        self.submit(command, number=84, message_id=120)
+        self.model.plan.assert_called_once()
+        self.critic.plan.assert_called_once()
+        self.telegram.message.assert_called_once()
+        self.assertEqual(self.telegram.message.call_args.kwargs["reply_to_message_id"], 120)
+
+    def test_uncertain_send_is_never_repeated_even_by_a_fresh_worker(self):
+        for number, outcome in enumerate((ProviderError("Telegram", "connection"), ProviderError("Telegram", 503),
+                                           {"chat": {"id": 8}, "message_id": 700, "text": "wrong recipient"}), 61):
+            with self.subTest(outcome=outcome):
+                self.telegram.message.reset_mock()
+                self.model.plan.reset_mock()
+                self.critic.plan.reset_mock()
+                self.telegram.message.side_effect = [outcome]
+                command = "/replay 2026-10-13 06:47 " + self.source
+                self.submit(command, number=number)
+                # Same worker, then new process with the persisted redacted update.
+                self.submit(command, number=number)
+                self.bot.db.close()
+                self.open_bot()
+                self.submit("/replay", number=number, replay_interrupted=True, replay_version=2)
+                self.submit(command, number=number)
+                self.telegram.message.assert_called_once()
+                self.model.plan.assert_called_once()
+                self.critic.plan.assert_called_once()
+                draft = self.telegram.message.call_args.args[1]
+                self.assertNotIn(draft, "\n".join(self.bot.db.iterdump()))
+
+    def test_legacy_marker_without_delivery_information_does_not_send_a_second_notice(self):
+        self.submit("/replay", replay_interrupted=True)
+        self.model.plan.assert_not_called()
+        self.critic.plan.assert_not_called()
+        self.telegram.message.assert_not_called()
+
+    def test_flood_wait_reading_photo_can_retry_before_review_or_send(self):
+        fields = {"caption": "/replay 2026-10-13 06:47 Учебное фото.",
+                  "photo": [{"file_id": "sample", "file_size": 15}]}
+        self.telegram.media.side_effect = [TelegramFloodWait(2), b"\xff\xd8\xfftest-photo"]
+        with self.assertRaises(TelegramFloodWait):
+            self.submit(number=71, **fields)
+        self.model.plan.assert_not_called()
+        self.critic.plan.assert_not_called()
+        self.telegram.message.assert_not_called()
+        self.submit(number=71, **fields)
+        self.assertEqual(self.telegram.media.call_count, 2)
+        self.model.plan.assert_called_once()
+        self.critic.plan.assert_called_once()
+        self.telegram.message.assert_called_once()
+        self.assertIn("Проект ответа для обычной записи", self.telegram.message.call_args.args[1])
 
     def test_document_and_invalid_photo_do_not_reach_plan_or_reviewer(self):
         caption = "/replay 2026-10-13 06:47"

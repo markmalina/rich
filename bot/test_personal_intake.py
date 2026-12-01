@@ -43,6 +43,7 @@ class PersonalIntakeTest(unittest.TestCase):
         self.assertNotIn("private fixture", repr(saved))
         self.assertTrue(json.loads(saved[0][0])["message"]["replay_interrupted"])
         self.assertEqual(intake.take(db), [example])
+        self.assertEqual(intake.take(db), [example], "a retry in the same process needs its original input")
         # Even if the worker dies before acknowledging the update, the restarted process
         # can only ask for a new example. A second model run or diary write is impossible.
         reopened = PersonalIntake(self.bot, 100, None, retryable)
@@ -55,11 +56,49 @@ class PersonalIntakeTest(unittest.TestCase):
         self.assertIn("ещё раз", self.telegram.message.call_args.args[1])
         with db:
             reopened.complete(db, 10)
+        with db:
+            intake.complete(db, 10)
+        self.assertNotIn(10, intake.replay_sources)
         ordinary = reopened.take(db)[0]
         self.assertEqual(ordinary["message"]["text"], "обычное рабочее сообщение")
         self.assertNotIn("reply_to_message", ordinary["message"])
         self.assertNotIn("quote", ordinary["message"])
         self.assertFalse(any(call.args[0] == 10 for call in self.bot.live_progress.ack.call_args_list))
+
+    def test_uncertain_reply_does_not_add_a_notice_before_the_next_command(self):
+        db = self.bot.db
+        db.execute("CREATE TABLE personal_intake (id INTEGER PRIMARY KEY, payload TEXT NOT NULL)")
+        intake = PersonalIntake(self.bot, 100, None, retryable)
+        incoming = [update(30, text="/replay first"), update(31, text="/replay second")]
+        intake._store(db, incoming)
+        self.bot.diary_replay_enabled = True
+        take = intake.take
+
+        def next_update(connection):
+            if not connection.execute("SELECT id FROM personal_intake LIMIT 1").fetchone():
+                raise KeyboardInterrupt
+            return take(connection)
+
+        sent = []
+
+        def send(chat, text, *, reply_to_message_id):
+            sent.append((reply_to_message_id, text))
+            if reply_to_message_id == 30:
+                # The server may already have shown this message in the chat.
+                raise ProviderError("Telegram", "connection")
+            return {"chat": {"id": chat}, "message_id": 131, "text": text}
+
+        self.telegram.message.side_effect = send
+        with patch.object(intake, "take", side_effect=next_update), \
+                patch("bot.diary_replay.preview", side_effect=["первый результат", "второй результат"]) as planner, \
+                self.assertRaises(KeyboardInterrupt):
+            self.bot._run_updates(100, None, intake)
+        self.assertEqual(planner.call_count, 2)
+        self.assertEqual([source for source, _ in sent], [30, 31])
+        self.assertIn("первый результат", sent[0][1])
+        self.assertIn("второй результат", sent[1][1])
+        self.assertEqual(intake.replay_sources, {})
+        self.assertEqual(self.bot.get("offset"), 32)
 
     def test_second_message_is_acknowledged_while_first_is_still_being_handled(self):
         handling, second_ack, both_done = Event(), Event(), Event()

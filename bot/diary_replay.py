@@ -4,6 +4,7 @@
 """Private, stateless preview of a historical diary input."""
 
 import datetime as dt
+import logging
 import re
 
 from .ledger import MOSCOW, PLAN_SCHEMA, action_catalog
@@ -29,7 +30,7 @@ def transport_update(update):
         return {"update_id": update["update_id"], "message": {
             "message_id": message["message_id"], "date": message["date"], "text": "/replay",
             "chat": {"id": message["chat"]["id"], "type": message["chat"]["type"]},
-            "from": {"id": message["from"]["id"]}, "replay_interrupted": True,
+            "from": {"id": message["from"]["id"]}, "replay_interrupted": True, "replay_version": 2,
         }}
     reply = message.get("reply_to_message") or {}
     if command(reply) or (reply.get("from", {}).get("is_bot") and (reply.get("text") or "").startswith(TITLE)):
@@ -135,13 +136,60 @@ def respond(bot, update):
             and type(chat.get("id")) is int and chat["id"] == bot.owner
             and type(author.get("id")) is int and author["id"] == bot.owner and not author.get("is_bot")):
         return
+    update_id = update["update_id"]
+    source_id = message["message_id"]
+    # Pre-upgrade markers have no record of an earlier send attempt.
+    if message.get("replay_interrupted") and message.get("replay_version") != 2:
+        logging.warning("Diary replay: update=%s delivery=legacy_unknown", update_id)
+        return
+    if bot.db.execute("SELECT 1 FROM replay_sends WHERE source_message_id=?", (source_id,)).fetchone():
+        return
+    if bot.replay_reply is None or bot.replay_reply[0] != source_id:
+        try:
+            body = preview(bot, message, update_id)
+        except (TelegramAccessRevoked, TelegramPollConflict, TelegramFloodWait, RecipientUnavailable):
+            raise
+        except ProviderError as error:
+            if error.provider == "Telegram" and error.status == 429:
+                raise
+            body = "Не удалось получить подтверждённый разбор."
+        except (ValueError, OverflowError, TypeError, KeyError, OSError):
+            body = "Не удалось получить подтверждённый разбор."
+        if len(body) > 3700:
+            body = body[:3600] + "\n… Показана часть результата."
+        bot.replay_reply = source_id, TITLE + "\n" + body
+    _, text = bot.replay_reply
+    # Commit the attempt first. A timeout or process death can follow successful delivery.
+    # This integer also fences two workers sharing the same private SQLite volume.
+    with bot.db:
+        claimed = bot.db.execute("INSERT OR IGNORE INTO replay_sends VALUES (?)", (source_id,)).rowcount
+    if not claimed:
+        bot.replay_reply = None
+        return
     try:
-        body = preview(bot, message, update["update_id"])
-    except (TelegramAccessRevoked, TelegramPollConflict, TelegramFloodWait, RecipientUnavailable):
-        raise
-    except (ProviderError, ValueError, OverflowError, TypeError, KeyError, OSError):
-        # Model or media errors can contain private text. Keep them out of cards and logs.
-        body = "Не удалось получить подтверждённый разбор."
-    if len(body) > 3700:
-        body = body[:3600] + "\n… Показана часть результата."
-    bot.telegram.message(bot.owner, TITLE + "\n" + body)
+        receipt = bot.telegram.message(bot.owner, text, reply_to_message_id=source_id)
+    except (ProviderError, OSError) as error:
+        if isinstance(error, (TelegramAccessRevoked, TelegramPollConflict)) or (
+                isinstance(error, ProviderError) and error.status == 429):
+            # No delivery: respect the access hold or backoff. Only a 429 retains the cached reply.
+            with bot.db:
+                bot.db.execute("DELETE FROM replay_sends WHERE source_message_id=?", (source_id,))
+            if error.status != 429:
+                bot.replay_reply = None
+            raise
+        bot.replay_reply = None
+        if isinstance(error, RecipientUnavailable):
+            raise
+        outcome = ("rejected" if isinstance(error, ProviderError) and error.status in (400, 403, 404)
+                   else "unknown")
+        logging.warning("Diary replay: update=%s delivery=%s", update_id, outcome)
+        return
+    bot.replay_reply = None
+    chat = receipt.get("chat") if isinstance(receipt, dict) else None
+    confirmed = (isinstance(chat, dict) and chat.get("id") == bot.owner
+                 and type(receipt.get("message_id")) is int and receipt["message_id"] > 0
+                 and receipt.get("text") == text)
+    if confirmed:
+        logging.info("Diary replay: update=%s delivery=confirmed", update_id)
+    else:
+        logging.warning("Diary replay: update=%s delivery=unknown", update_id)

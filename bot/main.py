@@ -236,6 +236,7 @@ class Bot:
         self.question_reviewer = None
         self.diary_audits = None
         self.diary_replay_enabled = False
+        self.replay_reply = None
         self.diary_recovery = False
         self.groups = None
         self.quiet_groups = None
@@ -259,6 +260,7 @@ class Bot:
         self.db = sqlite3.connect(directory / "bot.sqlite")
         self.db.execute("CREATE TABLE IF NOT EXISTS state (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
         self.db.execute("CREATE TABLE IF NOT EXISTS receipts (id INTEGER PRIMARY KEY, received TEXT NOT NULL)")
+        self.db.execute("CREATE TABLE IF NOT EXISTS replay_sends (source_message_id INTEGER PRIMARY KEY)")
         self.db.execute("CREATE TABLE IF NOT EXISTS bound_bases (user INTEGER PRIMARY KEY, spreadsheet TEXT UNIQUE)")
         self.db.execute("""
             CREATE TABLE IF NOT EXISTS owner_voice_probes (
