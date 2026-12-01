@@ -48,6 +48,7 @@
     "bot/ledger.py": "AGPL-3.0-only",
     "bot/diary_review.py": "AGPL-3.0-only",
     "bot/main.py": "AGPL-3.0-only",
+    "bot/receipt_table.py": "AGPL-3.0-only",
     "bot/rich_rules.py": "AGPL-3.0-only",
     "bot/quiet_forwards.py": "AGPL-3.0-only",
     "bot/practices.py": "AGPL-3.0-only",
