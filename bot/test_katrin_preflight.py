@@ -77,6 +77,28 @@ class KatrinPreflightTest(unittest.TestCase):
         self.assertFalse(sheets.append.called or sheets.update.called)
         self.assertNotIn(self.secret, json.dumps(report))
 
+    def test_bridge_reports_legacy_cells_without_disclosing_private_values(self):
+        env = dict(self.env, KATRIN_PRECHECK_BRIDGE_URL="configured-url", KATRIN_PRECHECK_BRIDGE_TOKEN=self.secret)
+        bridge = self.enterContext(patch.object(k, "ScriptSheets")).return_value
+        bridge.read.side_effect = [[k.INBOX_HEADERS], [["ID входящего"]], [], [["Репозиторий", self.secret]]]
+        report = k.inspect_bridge(Mock(), env, "sensitive-base")
+        self.assertEqual(report["status"], "workbook_schema")
+        self.assertEqual(report["checks"], {"inbox_header": True, "event_source_header": True,
+                                           "revision_header": False, "schema_version": False})
+        self.assertNotIn(self.secret, json.dumps(report))
+
+    def test_secondary_telegram_credential_is_verified_after_401_only(self):
+        self.env["KATRIN_PRECHECK_SECONDARY_TOKEN"] = "secondary-secret"
+        self.telegram.side_effect = [ProviderError("Telegram", 401), {"id": 391}]
+        self.enterContext(patch.object(k, "account", side_effect=k.CheckFailed("unexpected_account")))
+        telegram = self.enterContext(patch.object(k, "Telegram"))
+        report, ok = k.run("inspect", self.env)
+        self.assertFalse(ok)
+        self.assertEqual(report["telegram"]["source"], "secondary")
+        self.assertEqual(report["telegram_secondary"]["status"], "ok")
+        self.assertEqual([call.args[-1] for call in telegram.call_args_list], [self.secret, "secondary-secret"])
+        self.assertNotIn("secondary-secret", json.dumps(report))
+
     def test_group_requires_the_exact_chat_and_self_admin_in_a_private_supergroup(self):
         chat = {"id": -123, "type": "group", "title": "Друзья"}
         member = {"user": {"id": 391}, "status": "member"}
