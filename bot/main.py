@@ -219,7 +219,7 @@ class Bot:
             self.db.executemany("INSERT OR IGNORE INTO receipts VALUES (?, ?)",
                                 [(update["update_id"], stamp) for update in updates])
 
-    def run(self, *, personal_since=None):
+    def run(self, *, personal_since=None, personal_test_text=None):
         first_poll = True
         retry_used = False
         update_types = ["message"] + (UPDATE_TYPES if self.groups is not None else [])
@@ -260,7 +260,8 @@ class Bot:
                 for update in updates:
                     update_id = update["update_id"]
                     try:
-                        if personal_since is None or self.accepts_personal_update(update, personal_since):
+                        if personal_since is None or self.accepts_personal_update(
+                                update, personal_since, personal_test_text):
                             self.process_update(update)
                     except RecipientUnavailable as error:
                         callback = update.get("callback_query", {})
@@ -289,13 +290,14 @@ class Bot:
                 logging.error("Обработка прервана: %s", type(error).__name__)
                 time.sleep(30)
 
-    def accepts_personal_update(self, update, since):
+    def accepts_personal_update(self, update, since, test_text=None):
         message = update.get("message", {})
         chat = message.get("chat", {})
         author = message.get("from", {})
         sent = message.get("date")
         return (chat.get("type") == "private" and chat.get("id") == self.owner
-                and author.get("id") == self.owner and type(sent) is int and sent >= since)
+                and author.get("id") == self.owner and type(sent) is int and sent >= since
+                and (test_text is None or message.get("text") == test_text))
 
     def process_update(self, update):
         update_id = update["update_id"]
