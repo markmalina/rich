@@ -255,17 +255,6 @@ class ScriptSheets:
             raise ProviderError("Apps Script", "update not confirmed")
 
 
-    def diary_manifest(self):
-        try:
-            values = self.call("manifest", "'Манифест'!A1:D50").get("values")
-        except BridgeError as error:
-            if error.status != "operation rejected (unsupported operation)":
-                raise
-            return []
-        if not isinstance(values, list) or any(not isinstance(row, list) for row in values):
-            raise ProviderError("Apps Script", "invalid manifest")
-        return values
-
     def replace_diary_events(self, origin, before, after, fallback):
         before = [[row[i] if i < len(row) else "" for i in range(15)] for row in before]
         result = self.call("replace_diary_events", "'События'!A:O",

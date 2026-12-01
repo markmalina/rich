@@ -22,7 +22,7 @@ from .onboarding import (
 )
 from .pilot_check import BOT_USERNAME, GOOGLE_EMAIL, KATRIN_TOKEN, KATRIN_USERNAMES, verify_telegram
 from .providers import ProviderError, SHEETS_URL, ScriptSheets, Sheets, Telegram, request
-from .rich_rules import REVISION_HEADER, RULE_TAB, SCHEMA
+from .rich_rules import REVISION_HEADER, RULE_TAB, SCHEMA, read_manifest_range
 
 VOLUME_REGISTRY = "@katrin-volume"
 STATE = "katrin-registry.sqlite"
@@ -193,7 +193,7 @@ def verify_workbook_schema(sheets):
     if (sheets.read("'Входящие'!A1:H1") != [INBOX_HEADERS]
             or sheets.read("'События'!I1") != [["ID входящего"]]
             or sheets.read("'Входящие'!I1") != [[REVISION_HEADER]]
-            or ["Версия схемы", SCHEMA] not in sheets.read(RULE_TAB)):
+            or ["Версия схемы", SCHEMA] not in read_manifest_range(sheets, RULE_TAB)):
         raise CheckFailed("workbook_schema")
 
 
@@ -213,7 +213,7 @@ def inspect_bridge(session, env, base_id):
         "inbox_header": sheets.read("'Входящие'!A1:H1") == [INBOX_HEADERS],
         "event_source_header": sheets.read("'События'!I1") == [["ID входящего"]],
         "revision_header": sheets.read("'Входящие'!I1") == [[REVISION_HEADER]],
-        "schema_version": ["Версия схемы", SCHEMA] in sheets.read(RULE_TAB),
+        "schema_version": ["Версия схемы", SCHEMA] in read_manifest_range(sheets, RULE_TAB),
     }
     return {"status": "ok" if all(checks.values()) else "workbook_schema",
             "fingerprint": fingerprint(target), "checks": checks}

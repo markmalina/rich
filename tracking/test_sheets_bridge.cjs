@@ -103,6 +103,19 @@ test('reads only the bounded manifest range when the tab exists', () => {
   assert.deepEqual(fixture().post(request), {values: []});
 });
 
+test('reads rule metadata and personal entries under both manifest names before and after a rename', () => {
+  for (const suffix of ['A3:B5', 'A7:D50']) {
+    for (const name of ['Манифест', 'Правило']) {
+      const current = "'" + name + "'!" + suffix;
+      const {post, calls} = fixture(undefined, {[current]: [['Те же пункты']]}, [name]);
+      assert.deepEqual(post({range: "'Манифест'!" + suffix}), {values: [['Те же пункты']]});
+      assert.deepEqual(post({range: "'Правило'!" + suffix}), {values: [['Те же пункты']]});
+      assert.deepEqual(calls.map(call => call[2]), [current, current]);
+      assert.deepEqual(post({range: "'" + name + "'!A51:D100"}), {error: 'unsupported operation'});
+    }
+  }
+});
+
 test('repairs only the witnessed private source atomically and preserves unrelated rows', () => {
   const origin = 'tg-7-41';
   const event = (id, quantity, source = origin) => [

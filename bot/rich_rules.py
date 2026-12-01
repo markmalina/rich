@@ -10,8 +10,10 @@ from .providers import ProviderError, request
 REPO = "https://github.com/markmalina/rich"
 REPO_PATH = "markmalina/rich"
 SCHEMA = "rich-google-base-v1"
-RULE_TAB = "'Правило'!A3:B5"
-LOCAL_RULES = "'Правило'!A7:D50"
+MANIFEST = "Манифест"
+LEGACY_MANIFEST = "Правило"
+RULE_TAB = f"'{MANIFEST}'!A3:B5"
+LOCAL_RULES = f"'{MANIFEST}'!A7:D50"
 REVISION_HEADER = "Ревизия правил Rich"
 REVISION = re.compile(r"[0-9a-f]{40}")
 REF = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,79}")
@@ -20,6 +22,19 @@ TELEGRAM_PROMPT_FILES = ("diary-prompt.md", "telegram-prompt.md")
 
 def rules_url(ref="main"):
     return f"{REPO}/blob/{ref}/tracking/event-rules.md"
+
+
+def read_manifest_range(sheets, area):
+    try:
+        return sheets.read(area)
+    except ProviderError as error:
+        missing_range = (error.provider, error.status) in {
+            ("Google Sheets", 400),
+            ("Apps Script", "operation rejected (unsupported operation)"),
+        }
+        if not missing_range:
+            raise
+        return sheets.read(area.replace(f"'{MANIFEST}'!", f"'{LEGACY_MANIFEST}'!", 1))
 
 
 class RichRules:
@@ -31,7 +46,7 @@ class RichRules:
         self.cached = None
 
     def read(self, sheets):
-        if sheets.read(RULE_TAB) != [
+        if read_manifest_range(sheets, RULE_TAB) != [
             ["Репозиторий", REPO],
             ["Публичные правила", rules_url(self.ref)],
             ["Версия схемы", SCHEMA],
@@ -43,7 +58,7 @@ class RichRules:
         if self.cached is None or self.cached[0] != revision:
             documents = ("event-rules.md", *TELEGRAM_PROMPT_FILES)
             self.cached = revision, "\n\n".join(self.document(revision, name) for name in documents)
-        return revision, self.cached[1], sheets.read(LOCAL_RULES)
+        return revision, self.cached[1], read_manifest_range(sheets, LOCAL_RULES)
 
     def resolve(self):
         url = f"https://api.github.com/repos/{REPO_PATH}/git/ref/heads/{self.ref}"

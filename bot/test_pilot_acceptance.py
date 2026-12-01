@@ -332,7 +332,7 @@ class PilotAcceptanceTest(unittest.TestCase):
             self.assertTrue(all(formula.startswith("=") for formula in formulas.values()))
             base["Входящие"].write(1, 0, [["fixture-original"]])
             base["События"].write(1, 8, [["fixture-original", "", "", "fixture-event"]])
-            base["Правило"].write(6, 0, [["Личное правило"]])
+            base["Манифест"].write(6, 0, [["Личное правило"]])
 
             for step in (5, 6):
                 with self.subTest(step=step):
@@ -343,7 +343,7 @@ class PilotAcceptanceTest(unittest.TestCase):
                 self.assertEqual(sheet.spreadsheet_id, "test-file-2")
                 self.assertEqual(sheet.read("'Входящие'!A2"), [["fixture-original"]])
                 self.assertEqual(sheet.read("'События'!I2:L2"), [["fixture-original", "", "", "fixture-event"]])
-                self.assertEqual(sheet.read("'Правило'!A7"), [["Личное правило"]])
+                self.assertEqual(sheet.read("'Манифест'!A7"), [["Личное правило"]])
                 for title, cell in (("События", "P2"), ("Действия", "G2"), ("Экспорт Faces", "A2")):
                     self.assertEqual(sheet.read(f"'{title}'!{cell}"), [[formulas[title]]])
             self.assertEqual(len(writes), 6)

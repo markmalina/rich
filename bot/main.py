@@ -41,7 +41,7 @@ from .providers import (
 )
 from .practices import PracticeBook, practice_private_group_message
 from .quiet_groups import QuietGroups, configured_tracking_groups
-from .rich_rules import LOCAL_RULES, TELEGRAM_PROMPT_FILES, RichRules
+from .rich_rules import LOCAL_RULES, TELEGRAM_PROMPT_FILES, RichRules, read_manifest_range
 from .rx_acceptance import Acceptance, serve_operator
 from .sales import Sales
 from .voice_check import VoiceCheck
@@ -890,7 +890,7 @@ class Bot:
         revision = None
         if self.rules is None:
             instructions = self.instructions
-            local_rules = self.sheets.read(LOCAL_RULES)
+            local_rules = read_manifest_range(self.sheets, LOCAL_RULES)
         else:
             try:
                 revision, instructions, local_rules = self.rules.read(self.sheets)
@@ -912,14 +912,7 @@ class Bot:
         sent = dt.datetime.fromtimestamp(message["date"], MOSCOW)
         image = (original.read_bytes(), mime) if mime in IMAGE_TYPES else None
         if local_rules:
-            instructions += self.diary_rule_text("Личные правила этой БАЗЫ", local_rules)
-        if self.diary_audits is not None:
-            try:
-                manifest = self.sheets.diary_manifest()
-            except ProviderError:
-                raise InboxPending() from None
-            if manifest:
-                instructions += self.diary_rule_text("Манифест владельца", manifest)
+            instructions += self.diary_rule_text("Пункты Манифеста владельца", local_rules)
         payload = {
             "channel": "private", "assistant": self.agent_name,
             "received_at_msk": received.isoformat(), "sent_at_msk": sent.isoformat(),

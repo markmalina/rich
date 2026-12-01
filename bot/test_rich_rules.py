@@ -6,13 +6,13 @@ import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, call
 
 from .event_write import EVENTS, INBOX
 from .ledger import INBOX_HEADERS
 from .main import OWNER_VOICE_PROBE_CAPTION, Bot, bound_base_ids, pilot_user_ids
 from .providers import ProviderError
-from .rich_rules import LOCAL_RULES, REVISION_HEADER, RULE_TAB, RichRules
+from .rich_rules import LOCAL_RULES, REVISION_HEADER, RULE_TAB, RichRules, read_manifest_range
 from .test_tracker import FakeGoogle, NOW, event
 from tracking.rules_migration import rule_rows
 
@@ -55,6 +55,21 @@ class LiveRulesTest(unittest.TestCase):
         self.rules = RichRules(Mock(), "tracker-test")
         self.rules.resolve = Mock(return_value="a" * 40)
         self.rules.document = Mock(side_effect=lambda sha, name: f"{name} {sha}")
+
+    def test_manifest_reads_legacy_range_and_does_not_repeat_an_access_denial(self):
+        for provider, status in (("Google Sheets", 400),
+                                 ("Apps Script", "operation rejected (unsupported operation)")):
+            with self.subTest(provider=provider):
+                sheet = Mock()
+                rules = [["Личный пункт"]]
+                sheet.read.side_effect = [ProviderError(provider, status), rules]
+                self.assertEqual(read_manifest_range(sheet, LOCAL_RULES), rules)
+                self.assertEqual(sheet.read.call_args_list, [call(LOCAL_RULES), call("'Правило'!A7:D50")])
+        denied = Mock()
+        denied.read.side_effect = ProviderError("Google Sheets", 403)
+        with self.assertRaises(ProviderError):
+            read_manifest_range(denied, LOCAL_RULES)
+        denied.read.assert_called_once_with(LOCAL_RULES)
 
     def test_refreshes_coherently_and_keeps_local_rules_isolated(self):
         first = self.rules.read(RuleSheet())
