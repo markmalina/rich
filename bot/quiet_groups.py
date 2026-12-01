@@ -130,10 +130,13 @@ class QuietGroups:
         return (since is not None and since < update_id and active_member(
             self.telegram.api("getChatMember", {"chat_id": chat, "user_id": user})))
 
-    def private_command(self, update_id, user, text):
+    def private_command(self, update_id, user, text, *, original=True):
         command, _, code = text.partition(" ")
         if command not in {JOIN, LEAVE}:
             return False
+        if not original:
+            self.telegram.message(user, "Для изменения согласия отправь команду сам в личном чате.")
+            return True
         for chat, group in self.groups.items():
             if code.strip() != group["code"] or user not in group["members"]:
                 continue
@@ -341,6 +344,8 @@ class QuietGroups:
                 with self.db:
                     self.db.execute("UPDATE quiet_group_inputs SET spreadsheet=? WHERE update_id=?",
                                     (sheet.spreadsheet_id, update_id))
+                if version and not confirmed:
+                    self.clear_old_receipt(chat, msg, version, update_id)
                 details = json.loads(payload)
                 reporter = details.get("forwarded_by")
                 if reporter and (reporter != self.groups[chat]["tracker"] or
@@ -450,8 +455,11 @@ class QuietGroups:
             return rows, ""
         sent = dt.datetime.fromtimestamp(payload["date"], MOSCOW)
         if skip or done:
-            practices = self.practices.context(sheet, chat=chat, reply_to=payload.get("reply_to"), owner=user)
             choice = str(payload.get("clarification", "")).casefold().strip().rstrip(".")
+            # An explicit answer by the owner can disambiguate any of their
+            # active practices even if the group question itself had no link.
+            target = None if choice else payload.get("reply_to")
+            practices = self.practices.context(sheet, chat=chat, reply_to=target, owner=user)
             if choice:
                 practices = [p for p in practices if choice in {p["title"].casefold(), p["id"].casefold()}]
             if len(practices) != 1:
@@ -497,13 +505,25 @@ class QuietGroups:
             row[8] = origin
         return rows
 
-    def react(self, chat, msg):
+    def clear_old_receipt(self, chat, msg, version, update_id):
+        previous = self.db.execute("""
+            SELECT prior.reaction FROM quiet_group_inputs prior JOIN quiet_group_inputs current
+            ON current.update_id=? WHERE prior.chat=? AND prior.msg=? AND prior.version=?
+            AND current.reaction IS NULL
+        """, (update_id, chat, msg, version - 1)).fetchone()
+        if previous == ("applied",):
+            outcome = self.react(chat, msg, clear=True)
+            with self.db:
+                self.db.execute("UPDATE quiet_group_inputs SET reaction=? WHERE update_id=?", (outcome, update_id))
+
+    def react(self, chat, msg, *, clear=False):
         emoji = self.groups[chat]["reaction"]
-        if emoji is None:
+        if emoji is None and not clear:
             return "disabled"
         try:
             applied = self.telegram.api("setMessageReaction", {
-                "chat_id": chat, "message_id": msg, "reaction": [{"type": "emoji", "emoji": emoji}],
+                "chat_id": chat, "message_id": msg,
+                "reaction": [] if clear else [{"type": "emoji", "emoji": emoji}],
             })
             if applied is not True:
                 raise ProviderError("Telegram", "reaction not confirmed")
@@ -512,7 +532,7 @@ class QuietGroups:
                 raise
             logging.info("Тихий учёт RX: реакция недоступна")
             return "unavailable"
-        return "applied"
+        return "cleared" if clear else "applied"
 
     def finish(self, update_id, user, origin):
         self.bot.event_writes.finish(user, origin)

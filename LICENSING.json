@@ -48,6 +48,7 @@
     "bot/practices.py": "AGPL-3.0-only",
     "bot/test_practices.py": "AGPL-3.0-only",
     "bot/quiet_groups.py": "AGPL-3.0-only",
+    "bot/test_quiet_dispatch.py": "AGPL-3.0-only",
     "bot/test_quiet_groups.py": "AGPL-3.0-only",
     "bot/test_rich_rules.py": "AGPL-3.0-only",
     "bot/coaching.py": "AGPL-3.0-only",

@@ -295,7 +295,9 @@ class Bot:
             user = message.get("from", {}).get("id")
             if (self.quiet_groups is not None and type(user) is int and user > 0
                     and message["chat"].get("id") == user
-                    and (self.quiet_groups.private_command(update_id, user, message.get("text") or "")
+                    and (self.quiet_groups.private_command(
+                        update_id, user, message.get("text") or "", original=not any(message.get(field)
+                        for field in ("forward_origin", "forward_date", "via_bot", "sender_chat")))
                          or self.quiet_groups.answer(update_id, user, message))):
                 return
             if self.groups is None or not self.groups.private_history(message):
