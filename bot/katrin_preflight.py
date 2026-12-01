@@ -208,8 +208,14 @@ def inspect_bridge(session, env, base_id):
     """Check the existing workbook-scoped Rich bridge through its read API."""
     target = checked_id(base_id)
     sheets = ScriptSheets(session, env["KATRIN_PRECHECK_BRIDGE_URL"], env["KATRIN_PRECHECK_BRIDGE_TOKEN"], target)
-    verify_workbook_schema(sheets)
-    return target
+    checks = {
+        "inbox_header": sheets.read("'Входящие'!A1:H1") == [INBOX_HEADERS],
+        "event_source_header": sheets.read("'События'!I1") == [["ID входящего"]],
+        "revision_header": sheets.read("'Входящие'!I1") == [[REVISION_HEADER]],
+        "schema_version": ["Версия схемы", SCHEMA] in sheets.read(RULE_TAB),
+    }
+    return {"status": "ok" if all(checks.values()) else "workbook_schema",
+            "fingerprint": fingerprint(target), "checks": checks}
 
 
 def inspect_faces(session, base_id):
@@ -299,6 +305,11 @@ def run(mode, env):
             return identity["id"]
         telegram = Telegram(tg, env.get("KATRIN_PROBE_TOKEN") or env.get("TELEGRAM_BOT_TOKEN", ""))
         bot_id = section(report, "telegram", check_telegram)
+        if report["telegram"].get("http") == 401 and env.get("KATRIN_PRECHECK_SECONDARY_TOKEN"):
+            telegram = Telegram(tg, env["KATRIN_PRECHECK_SECONDARY_TOKEN"])
+            bot_id = section(report, "telegram_secondary", check_telegram)
+            if bot_id:
+                report["telegram"] = {**report["telegram_secondary"], "source": "secondary"}
         if env.get("KATRIN_PRECHECK_GROUP_ID"):
             report["telegram_group"] = {"status": "blocked"}
             if bot_id:
@@ -314,7 +325,10 @@ def run(mode, env):
         owner = section(report, "google_account", check_account)
         base = env.get("KATRIN_PRECHECK_WORKBOOK_ID") or env.get("TRACKER_SPREADSHEET_ID")
         if any(env.get(name) for name in ("KATRIN_PRECHECK_BRIDGE_URL", "KATRIN_PRECHECK_BRIDGE_TOKEN")):
-            section(report, "workbook_bridge", lambda: inspect_bridge(tg, env, base))
+            bridge = section(report, "workbook_bridge", lambda: inspect_bridge(tg, env, base),
+                             summarize=lambda value: None)
+            if bridge:
+                report["workbook_bridge"] = bridge
         if owner:
             if bot_id:
                 section(report, "registry", lambda: registry(google_session, env, bot_id, mode))
