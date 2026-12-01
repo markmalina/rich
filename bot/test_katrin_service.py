@@ -2,25 +2,27 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 
 import os
+from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import MagicMock, patch
 
-from . import katrin_service
+from . import katrin_service, test_source_identity
 from .pilot_check import BOT_USERNAME, KATRIN_TOKEN
-from .providers import ProviderError
+from .providers import ProviderError, TelegramAccessRevoked, TelegramPollConflict
+from .test_intake_guards import MediaGoogle
 
 
 SERVICE = {"RAILWAY_SERVICE_NAME": "katrin-bot"}
-PILOT = {**SERVICE, "TRACKER_PILOT": "1", BOT_USERNAME: "KatrinMalinaBot"}
+PILOT = {**SERVICE, "TRACKER_PILOT": "1", BOT_USERNAME: "KatrinMalinBot"}
 
 
 class KatrinServiceTests(unittest.TestCase):
     def setUp(self):
         self.enterContext(patch.dict(sys.modules, requests=MagicMock()))
         self.inspect = self.enterContext(patch.object(katrin_service.katrin_preflight, "main"))
-        self.worker = self.enterContext(patch.object(katrin_service.worker, "main"))
+        self.worker = self.enterContext(patch.object(katrin_service.worker, "run_worker"))
         event = self.enterContext(patch.object(katrin_service, "Event"))
         self.wait = event.return_value.wait
 
@@ -104,16 +106,20 @@ class KatrinServiceTests(unittest.TestCase):
                 self.worker.assert_not_called()
 
     def test_polling_delegates_to_normal_worker(self):
-        with patch.dict(os.environ, PILOT, clear=True), patch.object(katrin_service, "START_MODE", "polling"):
+        with TemporaryDirectory() as root, patch.dict(
+                os.environ, {**PILOT, KATRIN_TOKEN: "synthetic-token", "TRACKER_DATA_DIR": root}, clear=True
+        ), patch("builtins.print"), patch.object(katrin_service, "START_MODE", "polling"):
             katrin_service.main()
         self.worker.assert_called_once_with()
         self.inspect.assert_not_called()
-        self.wait.assert_not_called()
+        self.wait.assert_called_once_with()
 
     def test_named_secret_is_used_by_the_polling_worker(self):
         env = {**PILOT, BOT_USERNAME: "KatrinMalinBot", KATRIN_TOKEN: "synthetic-token",
                "TELEGRAM_BOT_TOKEN": "former-token"}
-        with patch.dict(os.environ, env, clear=True), patch.object(katrin_service, "START_MODE", "polling"):
+        with TemporaryDirectory() as root, patch.dict(
+                os.environ, {**env, "TRACKER_DATA_DIR": root}, clear=True
+        ), patch("builtins.print"), patch.object(katrin_service, "START_MODE", "polling"):
             katrin_service.main()
             self.assertEqual(os.environ["TELEGRAM_BOT_TOKEN"], "synthetic-token")
         self.worker.assert_called_once_with()
@@ -133,3 +139,78 @@ class KatrinServiceTests(unittest.TestCase):
         self.inspect.assert_not_called()
         self.worker.assert_not_called()
         self.wait.assert_not_called()
+
+    def test_google_only_check_reports_bridge_and_oauth_independently(self):
+        oauth = self.enterContext(patch.object(katrin_service.katrin_preflight, "oauth_session"))
+        account = self.enterContext(patch.object(katrin_service.katrin_preflight, "account"))
+        account.side_effect = katrin_service.katrin_preflight.CheckFailed("unexpected_account")
+        bridge = self.enterContext(patch.object(katrin_service.katrin_preflight, "inspect_bridge",
+                                               return_value={"status": "ok"}))
+        env = {**SERVICE, katrin_service.TEST_BASE_ID: "closed-test", "KATRIN_PRECHECK_WORKBOOK_ID": "production",
+               "TRACKER_PILOT_USERS": "[7]", "KATRIN_PRECHECK_BOUND_BASES": '{"7":"closed-test"}',
+               katrin_service.GOOGLE_EMAIL: "synthetic@example.test"}
+        env.update(dict.fromkeys(katrin_service.OAUTH_KEYS, "synthetic"))
+        with patch.dict(os.environ, env, clear=True), patch("builtins.print") as output:
+            katrin_service.main()
+        self.assertIn('"test_binding": {"status": "ok"}', output.call_args_list[0].args[0])
+        self.assertIn('"test_oauth_account": {"status": "unexpected_account"}', output.call_args_list[0].args[0])
+        self.assertIn('"test_bridge": {"status": "ok"}', output.call_args_list[0].args[0])
+        self.assertNotIn("closed-test", output.call_args_list[0].args[0])
+        oauth.assert_called_once()
+        bridge.assert_called_once()
+        self.inspect.assert_not_called()
+        self.worker.assert_not_called()
+
+    def test_google_only_check_never_opens_production_workbook(self):
+        bridge = self.enterContext(patch.object(katrin_service.katrin_preflight, "inspect_bridge"))
+        result = katrin_service.check_google_test_base({
+            katrin_service.TEST_BASE_ID: "same-file", "KATRIN_PRECHECK_WORKBOOK_ID": "same-file",
+        })
+        self.assertEqual(result["test_target"], {"status": "test_target_is_production"})
+        bridge.assert_not_called()
+
+    def test_each_reserve_replays_and_rolls_back_without_resetting_bindings_or_cursor(self):
+        names = {katrin_service.MAIN_BOT: 11, "erexobot": 22, "katrinmalinabot": 33}
+        for reserve in ("erexobot", "katrinmalinabot"):
+            with self.subTest(reserve=reserve), TemporaryDirectory() as root:
+                sheets = MediaGoogle()
+                seen = []
+
+                def worker():
+                    route = os.environ[BOT_USERNAME]
+                    data = Path(os.environ["TRACKER_DATA_DIR"])
+                    data.mkdir(parents=True, exist_ok=True)
+                    self.assertEqual(os.environ["TELEGRAM_BOT_TOKEN"], route + "-synthetic")
+                    self.assertEqual(os.environ["TRACKER_BOUND_BASES"], '{"7":"fixture"}')
+                    self.assertEqual(os.environ["TRACKER_PILOT_USERS"], "[7]")
+                    bot = katrin_service.worker.Bot(MagicMock(), sheets, None, data, 7)
+                    try:
+                        bot.bind_telegram_sources(names[route])
+                        seen.append(bot.get("offset"))
+                        test_source_identity.SourceIdentityTest.submit(bot, 14, "/record Завтрак | Гранола | 80 г")
+                        bot.put("offset", names[route])
+                    finally:
+                        bot.db.close()
+
+                self.worker.side_effect = worker
+                for route in (katrin_service.MAIN_BOT, reserve, reserve, katrin_service.MAIN_BOT):
+                    env = {**PILOT, BOT_USERNAME: route, katrin_service.ACTIVE_BOT: route,
+                           katrin_service.ROUTE_SECRETS[route]: route + "-synthetic", "TRACKER_DATA_DIR": root,
+                           "TRACKER_BOUND_BASES": '{"7":"fixture"}', "TRACKER_PILOT_USERS": "[7]"}
+                    with patch.dict(os.environ, env, clear=True):
+                        self.assertEqual(katrin_service.run_polling_route(os.environ), "stopped")
+                self.assertEqual(seen, [None, None, names[reserve], 11])
+                self.assertEqual(len(sheets.inbox), 2)
+                self.assertEqual(len(sheets.events), 2)
+
+    def test_revocation_or_conflict_holds_all_routes_across_start(self):
+        for error in (TelegramAccessRevoked(), TelegramPollConflict()):
+            with self.subTest(error=error.status), TemporaryDirectory() as root:
+                self.worker.reset_mock()
+                self.worker.side_effect = error
+                env = {**PILOT, KATRIN_TOKEN: "main-synthetic", "TRACKER_DATA_DIR": root}
+                self.assertEqual(katrin_service.run_polling_route(env.copy()), f"http_{error.status}")
+                reserve = {**env, katrin_service.ACTIVE_BOT: "erexobot", BOT_USERNAME: "erexobot",
+                           katrin_service.ROUTE_SECRETS["erexobot"]: "reserve-synthetic"}
+                self.assertEqual(katrin_service.run_polling_route(reserve), "held")
+                self.worker.assert_called_once_with()
