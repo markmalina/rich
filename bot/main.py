@@ -35,7 +35,7 @@ from .pilot_check import (
 )
 from .providers import (
     Model, ProviderError, RecipientUnavailable, ScriptSheets, Sheets, Telegram,
-    TelegramAccessRevoked, TelegramPollConflict,
+    TelegramAccessRevoked, TelegramFloodWait, TelegramPollConflict,
 )
 from .practices import PracticeBook, practice_private_group_message
 from .quiet_groups import QuietGroups, configured_tracking_groups
@@ -219,8 +219,9 @@ class Bot:
             self.db.executemany("INSERT OR IGNORE INTO receipts VALUES (?, ?)",
                                 [(update["update_id"], stamp) for update in updates])
 
-    def run(self):
+    def run(self, *, personal_since=None):
         first_poll = True
+        retry_used = False
         update_types = ["message"] + (UPDATE_TYPES if self.groups is not None else [])
         if self.quiet_groups is not None:
             update_types.append("edited_message")
@@ -259,7 +260,8 @@ class Bot:
                 for update in updates:
                     update_id = update["update_id"]
                     try:
-                        self.process_update(update)
+                        if personal_since is None or self.accepts_personal_update(update, personal_since):
+                            self.process_update(update)
                     except RecipientUnavailable as error:
                         callback = update.get("callback_query", {})
                         message = callback.get("message", update.get("message", {}))
@@ -271,14 +273,29 @@ class Bot:
                     with self.db:
                         self.db.execute("INSERT OR REPLACE INTO state VALUES ('offset', ?)", (str(update_id + 1),))
                         self.db.execute("DELETE FROM receipts WHERE id = ?", (update_id,))
+                retry_used = False
             except (TelegramAccessRevoked, TelegramPollConflict):
                 raise
             except ProviderError as error:
                 logging.warning("%s", error)
-                time.sleep(20)
+                if personal_since is not None:
+                    if retry_used or not retryable(error):
+                        raise
+                    retry_used = True
+                time.sleep(max(20, error.retry_after) if isinstance(error, TelegramFloodWait) else 20)
             except Exception as error:
+                if personal_since is not None:
+                    raise
                 logging.error("Обработка прервана: %s", type(error).__name__)
                 time.sleep(30)
+
+    def accepts_personal_update(self, update, since):
+        message = update.get("message", {})
+        chat = message.get("chat", {})
+        author = message.get("from", {})
+        sent = message.get("date")
+        return (chat.get("type") == "private" and chat.get("id") == self.owner
+                and author.get("id") == self.owner and type(sent) is int and sent >= since)
 
     def process_update(self, update):
         update_id = update["update_id"]
