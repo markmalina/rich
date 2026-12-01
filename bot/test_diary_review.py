@@ -4,10 +4,10 @@
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from .diary_review import DiaryAudits, DiaryReviewer
-from .main import Bot
+from .main import Bot, MEDIA_RECEIVED
 from .providers import ProviderError
 from .test_tracker import FakeGoogle, NOW, event
 
@@ -67,9 +67,11 @@ class DiaryReviewTest(unittest.TestCase):
 
     def test_repeated_rejections_preserve_only_source_and_notify_developer(self):
         self.model.plan.return_value = self.plan(10)
-        self.critic.plan.return_value = {"verdict": "revise", "feedback": "Число отличается.", "reply": ""}
+        rejected = {"verdict": "revise", "feedback": "Число отличается.", "reply": ""}
+        self.critic.plan.side_effect = [rejected, rejected, rejected, {"next_step": "contact_developer"}]
         self.bot.dispatch(41, self.message, NOW)
-        self.assertEqual(self.critic.plan.call_count, 3)
+        self.assertEqual(self.critic.plan.call_count, 4)
+        self.assertEqual(self.critic.plan.call_args.args[1]["phase"], "missing_reply")
         self.assertEqual(len(self.sheets.inbox), 1)
         self.assertFalse(self.sheets.events)
         self.assertIn("нужна проверка разработчика", self.telegram.message.call_args.args[1])
@@ -80,7 +82,7 @@ class DiaryReviewTest(unittest.TestCase):
         self.model.plan.return_value = self.plan(15)
         self.critic.plan.side_effect = ProviderError("OpenAI", 503)
         self.bot.dispatch(41, self.message, NOW)
-        self.assertEqual(self.critic.plan.call_count, 1)
+        self.assertEqual(self.critic.plan.call_count, 2)
         self.assertEqual(len(self.sheets.inbox), 1)
         self.assertFalse(self.sheets.events)
         self.assertIn("проверка плана", self.telegram.message.call_args.args[1])
@@ -195,3 +197,96 @@ class DiaryReviewTest(unittest.TestCase):
         self.assertEqual(self.telegram.message.call_count, 1)
         self.assertEqual([row[4] for row in self.sheets.events], [15])
         self.assertEqual(recovered.diary_audits.get(41), ("done", {}))
+
+
+    def send_photo(self, update_id):
+        message = {**self.message, "chat": {"id": 7, "type": "private"}, "message_id": update_id,
+                   "photo": [{"file_id": "photo", "file_size": 1024}]}
+        message.pop("text")
+        update = {"update_id": update_id, "message": message}
+        self.bot.receive([update])
+        self.bot.process_update(update)
+        return update
+
+    def test_receipt_without_caption_is_acknowledged_and_checked_with_original_twice(self):
+        image = b"\xff\xd8\xfftest jpeg"
+        self.telegram.media.return_value = image
+        self.model.plan.return_value = {"decision": "record", "continues": False,
+                                        "extracted": "Итого 420 RUB", "message": "",
+                                        "events": [event("purchase", amount=420, currency="RUB", resource="Продукты")]}
+        def review(instructions, payload, schema, attachment):
+            self.assertEqual(attachment, (image, "image/jpeg"))
+            self.assertTrue(payload["has_image"])
+            if payload["phase"] == "before_write":
+                self.assertEqual(self.telegram.message.call_args.args[1], MEDIA_RECEIVED)
+                self.assertFalse(self.sheets.events)
+                return {"verdict": "accept", "feedback": "", "reply": "Записала покупку на 420 ₽."}
+            self.assertEqual(payload["phase"], "after_delivery")
+            self.assertEqual(payload["telegram_text"], "Записала покупку на 420 ₽.")
+            self.assertTrue(payload["stored_rows"])
+            return {"verdict": "accept", "feedback": "", "reply": ""}
+
+        self.critic.plan.side_effect = review
+        update = self.send_photo(41)
+        self.bot.process_update(update)
+        self.assertEqual(len(self.sheets.inbox), 1)
+        self.assertIn(("'Входящие'!F2", [["Итого 420 RUB"]]), self.sheets.updates)
+        self.assertEqual(self.telegram.message.call_count, 2)
+        self.assertEqual(self.critic.plan.call_count, 2)
+
+    def test_silent_handler_gets_reviewed_status_and_developer_alert_once(self):
+        self.bot.dispatch = Mock(return_value=None)
+        self.critic.plan.return_value = {"next_step": "resend_image"}
+        update = self.send_photo(41)
+        self.bot.process_update(update)
+        self.assertEqual(self.telegram.message.call_count, 2)
+        text = self.telegram.message.call_args.args[1]
+        self.assertIn("пришли чёткое фото", text)
+        self.assertIn("Сохранение исходника в БАЗЕ пока не подтверждено", text)
+        self.assertIn("нужна проверка разработчика", text)
+        self.assertEqual(self.critic.plan.call_args.args[1]["phase"], "missing_reply")
+
+    def test_missing_telegram_file_still_gets_reply_if_bridge_cannot_clear_link(self):
+        self.telegram.media.side_effect = ProviderError("Telegram media", "file unavailable")
+        self.sheets.update = Mock(side_effect=ProviderError("Apps Script", "operation rejected (unsupported operation)"))
+        update = self.send_photo(41)
+        self.bot.process_update(update)
+        self.assertEqual(self.telegram.message.call_count, 2)
+        self.assertIn("не смогла открыть файл", self.telegram.message.call_args.args[1])
+        self.assertFalse(self.sheets.events)
+        self.model.plan.assert_not_called()
+
+    def test_stalled_update_is_reported_without_holding_following_attachment(self):
+        append = self.sheets.append
+        self.sheets.append = Mock(side_effect=ProviderError("Apps Script", "connection"))
+        self.critic.plan.return_value = {"next_step": "contact_developer"}
+        self.send_photo(41)
+        self.send_photo(42)
+        self.assertEqual([x.args[1] for x in self.telegram.message.call_args_list], [MEDIA_RECEIVED, MEDIA_RECEIVED])
+        for now in (100, 220, 340):
+            with patch("bot.main.time.time", return_value=now):
+                self.bot.reconcile_inbox(43)
+        self.assertIn("нужна проверка разработчика", self.telegram.message.call_args.args[1])
+        stored = self.bot.db.execute("SELECT needs_review, payload FROM deferred_inbox WHERE update_id=41").fetchone()
+        self.assertEqual(stored[0], 1)
+        self.assertIn('"file_id": "photo"', stored[1])
+
+        self.sheets.append = append
+        self.telegram.media.side_effect = ProviderError("Telegram media", "file unavailable")
+        with patch("bot.main.time.time", return_value=341):
+            self.bot.reconcile_inbox(43)
+        self.assertEqual([row[0] for row in self.sheets.inbox], ["tg-7-42"])
+        self.assertIn("не смогла открыть файл", self.telegram.message.call_args.args[1])
+        self.assertFalse(self.bot.inbox_writes.waiting(7))
+
+
+    def test_silent_text_also_reaches_the_checker(self):
+        message = {**self.message, "chat": {"id": 7, "type": "private"}}
+        update = {"update_id": 41, "message": message}
+        self.bot.dispatch = Mock(return_value=None)
+        self.critic.plan.return_value = {"next_step": "contact_developer"}
+        self.bot.receive([update])
+        self.bot.process_update(update)
+        self.assertEqual(self.telegram.message.call_count, 1)
+        self.assertEqual(self.critic.plan.call_args.args[1]["attachment"], "text")
+        self.assertIn("ответ на сообщение", self.telegram.message.call_args.args[1])

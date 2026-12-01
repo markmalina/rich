@@ -16,6 +16,17 @@ REVIEW_SCHEMA = strict_object({
 })
 
 
+MISSING_REPLY_SCHEMA = strict_object({
+    "next_step": {"type": "string", "enum": ["resend_image", "describe_attachment", "contact_developer"]},
+})
+
+MISSING_REPLY_GUIDANCE = {
+    "resend_image": "Если можешь, пришли чёткое фото JPG или PNG.",
+    "describe_attachment": "Можешь написать, что в файле и что нужно учесть.",
+    "contact_developer": "",
+}
+
+
 class DiaryReviewer:
     def __init__(self, model, instructions):
         self.model = model
@@ -36,19 +47,20 @@ class DiaryReviewer:
             })
         return details
 
-    def review(self, request, plan, decision, batch, draft, actions, rules="", *, query_evidence=None):
+    def review(self, request, plan, decision, batch, draft, actions, rules="", *, query_evidence=None, image=None):
         previous = request.get("previous_question")
         continuation = ({"text": previous["text"], "question": previous["question"]}
                         if previous and plan["continues"] else None)
         source = {
             "assistant": request["assistant"], "text": request["text"], "transcript": request["transcript"],
             "sent_at_msk": request["sent_at_msk"], "extracted_attachment": plan.get("extracted"),
-            "continuation": continuation,
+            "continuation": continuation, "has_image": bool(image),
         }
         if decision == "query" and query_evidence is not None:
             checked = self.check("", {
                 **source, "phase": "before_answer", "decision": decision,
                 "proposed_reply": draft, "query_evidence": query_evidence,
+                "unconfirmed_answer": plan.get("unconfirmed_answer", False),
             })
             if checked["verdict"] == "accept":
                 return draft, ""
@@ -56,13 +68,13 @@ class DiaryReviewer:
         candidate = self.check(rules, {
             **source, "phase": "before_write", "decision": decision, "proposed_reply": draft,
             "planned_rows": self.describe(batch.rows, actions, batch.fallback) if batch else [],
-        })
+        }, image=image)
         reply = candidate["reply"].strip()
         if candidate["verdict"] == "accept" and 0 < len(reply) <= 3600:
             return reply, ""
         return "", self.feedback(candidate)
 
-    def delivery(self, job, actual, receipt):
+    def delivery(self, job, actual, receipt, *, image=None):
         request = job["request"]
         previous = request.get("previous_question")
         continuation = ({"text": previous["text"], "question": previous["question"]}
@@ -75,6 +87,7 @@ class DiaryReviewer:
                 "text": request["text"], "transcript": request["transcript"], "sent_at_msk": request["sent_at_msk"],
                 "extracted_attachment": job["extracted"], "continuation": continuation,
                 "telegram_text": receipt["text"], "query_evidence": job["query_evidence"],
+                "unconfirmed_answer": job.get("unconfirmed_answer", False),
             })
             return "" if checked["verdict"] == "accept" else self.feedback(checked)
         verdict = self.check(job["rules"], {
@@ -84,15 +97,26 @@ class DiaryReviewer:
             "decision": job["decision"], "approved_reply": job["draft"], "query_result": job.get("query_result", ""),
             "telegram_text": receipt["text"],
             "planned_rows": self.describe(batch.get("rows", []), job["actions"], fallback),
-            "stored_rows": self.describe(actual, job["actions"], fallback),
-        })
+            "stored_rows": self.describe(actual, job["actions"], fallback), "has_image": bool(image),
+        }, image=image)
         if verdict["verdict"] == "accept":
             return ""
         return self.feedback(verdict)
 
-    def check(self, rules, payload):
-        answer = self.model.plan(self.instructions + "\n\n## Действующие правила\n\n" + rules,
-                                 payload, REVIEW_SCHEMA)
+    def advise_missing_reply(self, attachment, source_saved, stage):
+        plan = self.model.plan(self.instructions, {
+            "phase": "missing_reply", "attachment": attachment, "source_saved": source_saved,
+            "stage": stage, "delivery": "no substantive reply confirmed",
+        }, MISSING_REPLY_SCHEMA)
+        if not isinstance(plan, dict) or plan.get("next_step") not in MISSING_REPLY_GUIDANCE:
+            raise ProviderError("OpenAI", "invalid missing reply review")
+        return MISSING_REPLY_GUIDANCE[plan["next_step"]]
+
+    def check(self, rules, payload, *, image=None):
+        instructions = self.instructions + "\n\n## Действующие правила\n\n" + rules
+        answer = self.model.plan(instructions, payload, REVIEW_SCHEMA, image) if image else self.model.plan(
+            instructions, payload, REVIEW_SCHEMA
+        )
         if (answer.get("verdict") not in {"accept", "revise"} or not isinstance(answer.get("reply"), str)
                 or not isinstance(answer.get("feedback"), str)):
             raise ProviderError("OpenAI", "invalid review")

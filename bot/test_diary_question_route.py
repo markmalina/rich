@@ -66,7 +66,7 @@ class QuestionRouteTest(unittest.TestCase):
     @staticmethod
     def message(user=7):
         return {"chat": {"type": "private", "id": user}, "from": {"id": user}, "message_id": 41,
-                "date": int(NOW.timestamp()), "text": "Катрин, дай мои ошибки за сегодня"}
+                "date": int(NOW.timestamp()), "text": "Катрин, во сколько я сегодня встал?"}
 
     def test_sent_receipt_review_reads_again_and_corrects_without_recording(self):
         def critic(rules, payload, schema):
@@ -89,6 +89,36 @@ class QuestionRouteTest(unittest.TestCase):
         self.assertEqual(len(self.sheets.inbox), 1)
         self.assertEqual(self.sheets.events, [])
         self.assertIsNone(self.bot.event_writes.find(7, 41))
+
+    def test_exhausted_manifest_review_delivers_an_independently_reviewed_status(self):
+        question = self.message()
+        question["text"] = "Дай мои ошибки за сегодня"
+        self.selection["sources"] = ["events"]
+
+        def produce(rules, payload, schema, image=None):
+            if payload.get("phase") != "answer":
+                return self.produce(rules, payload, schema, image)
+            self.assertTrue(payload["selection"]["compare_manifest"])
+            self.assertIn("manifest", payload["selection"]["sources"])
+            return {"reply": "Прочитала записи за день.", "grounding": "insufficient", "support": []}
+
+        def critic(rules, payload, schema):
+            self.check(rules, payload, schema)
+            if payload["unconfirmed_answer"]:
+                return {"verdict": "accept", "feedback": "", "reply": ""}
+            return {"verdict": "revise", "feedback": "Подтверди критерий.", "reply": ""}
+
+        self.model.plan.side_effect = produce
+        self.critic.plan.side_effect = critic
+        with patch("bot.main.read_diary_evidence", return_value=self.evidence("06:30")) as reader:
+            self.process(question)
+        self.assertEqual(self.critic_phases, ["before_answer"] * 4 + ["after_delivery"])
+        self.assertEqual(reader.call_count, 4)
+        user, reply = self.sent[0]
+        self.assertEqual(user, 7)
+        self.assertIn("не смогла надёжно подтвердить расхождения с Манифестом", reply)
+        self.assertEqual(len(self.sent), 1)
+        self.assertEqual(self.sheets.events, [])
 
     def test_bound_voice_uses_own_base_across_deferred_delivery(self):
         other = FakeGoogle()

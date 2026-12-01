@@ -5,6 +5,7 @@
 
 from datetime import date
 from pathlib import Path
+import re
 
 from .ledger import strict_object
 from .providers import ProviderError
@@ -14,6 +15,11 @@ QUESTION_PROMPT = (Path(__file__).resolve().parents[1] / "tracking" / "diary-que
     encoding="utf-8"
 )
 QUESTION_SOURCES = ("events", "inbox", "manifest", "actions")
+DAILY_MANIFEST = re.compile(
+    r"(?:к[аэ]трин[,.!]?\s+)?(?:дай|покажи|назови|перечисли)\s+мои\s+ошибки"
+    r"\s+за\s+(сегодня(?:шний\s+день)?|вчера(?:шний\s+день)?)[.!?\s]*",
+    re.IGNORECASE,
+)
 QUERY_SELECTION = strict_object({
     "sources": {"type": "array", "items": {"type": "string", "enum": list(QUESTION_SOURCES)}},
     "start_date": {"type": ["string", "null"]},
@@ -48,7 +54,7 @@ def question_input(request):
     }
 
 
-def plan_question(model, request, rules):
+def plan_question(model, request, rules, *, compare_manifest=False):
     # The write rules can include the entire personal manifesto. Read only the
     # sources this question needs; a cell never becomes an instruction.
     payload = {"phase": "select", **question_input(request)}
@@ -58,11 +64,12 @@ def plan_question(model, request, rules):
     sources = list(dict.fromkeys(selection["sources"]))
     if any(source not in QUESTION_SOURCES for source in sources):
         raise QuestionNeedsRevision("Выбери только разрешённые источники БАЗЫ.")
-    compare_manifest = selection.get("compare_manifest", False)
+    daily = DAILY_MANIFEST.fullmatch((payload["text"] or payload["transcript"] or "").strip())
+    compare_manifest = compare_manifest or bool(daily) or selection.get("compare_manifest", False)
     if compare_manifest:
         if "manifest" not in sources:
             sources.append("manifest")
-        if not {"events", "inbox"}.intersection(sources):
+        if "events" not in sources:
             sources.append("events")
     for key in ("start_date", "end_date"):
         value = selection[key]
