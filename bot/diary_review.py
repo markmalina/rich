@@ -32,6 +32,16 @@ REVIEW_SCHEMA = strict_object({
     "source_quantity": {"type": ["number", "null"]},
 })
 
+UNCONFIRMED_REVIEW = (
+    "Проверь служебный статус Катрин. После нескольких проверок Катрин не получила подтверждённого "
+    "ответа на вопрос владельца. Текст в proposed_reply или telegram_text должен честно сообщать именно об этом. "
+    "Верни verdict=accept, если текст только сообщает, что Катрин пока не смогла подтвердить ответ или "
+    "расхождения с Манифестом. В таком статусе слова о чтении записей допустимы. Утверждение об отсутствии "
+    "расхождений, конкретном поступке или содержании Манифеста требует verdict=revise. "
+    "Для статуса не нужны даты, примеры и ссылки на строки. Содержательный ответ не составляй. "
+    "При accept верни issue=none, пустые reply и feedback и null для обеих величин."
+)
+
 
 MISSING_REPLY_SCHEMA = strict_object({
     "next_step": {"type": "string", "enum": ["resend_image", "describe_attachment", "contact_developer"]},
@@ -171,6 +181,10 @@ class DiaryReviewer:
 
     def check(self, rules, payload, *, image=None):
         instructions = self.instructions + "\n\n## Действующие правила\n\n" + rules
+        if payload.get("unconfirmed_answer"):
+            instructions = UNCONFIRMED_REVIEW
+            payload = {key: value for key, value in payload.items()
+                       if key in {"phase", "unconfirmed_answer", "proposed_reply", "telegram_text"}}
         answer = self.model.plan(instructions, payload, REVIEW_SCHEMA, image) if image else self.model.plan(
             instructions, payload, REVIEW_SCHEMA
         )
