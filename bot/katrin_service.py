@@ -14,7 +14,7 @@ from .providers import ProviderError, Telegram
 
 
 # Change the operating mode through a reviewed Rich release.
-START_MODE = "test-binding"
+START_MODE = "paused"
 IDENTITY_CLAIM = ".katrin-identity-20261201-confirmed-username"
 
 
