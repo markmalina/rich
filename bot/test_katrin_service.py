@@ -28,6 +28,20 @@ class KatrinServiceTests(unittest.TestCase):
         self.wait.assert_called_once_with()
         self.worker.assert_not_called()
 
+    def test_registry_preparation_stays_idle_on_success_and_failure(self):
+        for status in (0, 1):
+            with self.subTest(status=status), patch.dict(os.environ, SERVICE, clear=True):
+                self.inspect.reset_mock(return_value=True)
+                self.wait.reset_mock()
+                self.inspect.return_value = status
+                with patch.object(katrin_service, "START_MODE", "init-registry"), patch("builtins.print") as output:
+                    katrin_service.main()
+                self.inspect.assert_called_once_with(["init-registry"])
+                self.wait.assert_called_once_with()
+                output.assert_called_once_with(
+                    f"Katrin init-registry finished; check_exit={status}; polling disabled", flush=True)
+                self.worker.assert_not_called()
+
     def test_polling_delegates_to_normal_worker(self):
         with patch.dict(os.environ, PILOT, clear=True), patch.object(katrin_service, "START_MODE", "polling"):
             katrin_service.main()

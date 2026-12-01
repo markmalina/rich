@@ -18,9 +18,9 @@ def main():
     if os.environ.get("RAILWAY_SERVICE_NAME") != "katrin-bot":
         raise SystemExit("Katrin launcher requires the katrin-bot Railway service")
 
-    if START_MODE == "inspect":
-        katrin_preflight.main(["inspect"])
-        print("Katrin preflight finished; polling disabled", flush=True)
+    if START_MODE in {"inspect", "init-registry"}:
+        status = katrin_preflight.main([START_MODE])
+        print(f"Katrin {START_MODE} finished; check_exit={status}; polling disabled", flush=True)
         Event().wait()
         return
 
