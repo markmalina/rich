@@ -45,6 +45,15 @@ function rxAuthorized_(candidate, token) {
 function rxValues_(body, spreadsheet) {
   const range = body.range;
   if (typeof range !== 'string') return {error: 'unsupported operation'};
+  if (body.operation === 'manifest' && range === "'Манифест'!A1:D50") {
+    const {sheets} = Sheets.Spreadsheets.get(spreadsheet, {fields: 'sheets(properties(title))'});
+    if (!(sheets || []).some(sheet => sheet.properties.title === 'Манифест')) return {values: []};
+    const result = Sheets.Spreadsheets.Values.get(spreadsheet, range, {valueRenderOption: 'UNFORMATTED_VALUE'});
+    return {values: result.values || []};
+  }
+  if (body.operation === 'replace_diary_events' && range === "'События'!A:O") {
+    return rxLocked_(() => rxReplaceDiaryEvents_(spreadsheet, body.rows));
+  }
   // Return a single typed practice decision only. Ordinary private input stays unavailable here.
   const practice = /^'Входящие'!A([2-9]|[1-9][0-9]{1,6}):D\1$/.exec(range);
   if (body.operation === 'read' && practice) {
@@ -61,10 +70,12 @@ function rxValues_(body, spreadsheet) {
   if (body.operation === 'append' &&
       ((range === "'Входящие'!A:H" && rxRows_(body.rows, 8, 1)) ||
        (range === "'События'!A:O" && rxRows_(body.rows, 15, 40)))) {
-    const result = Sheets.Spreadsheets.Values.append({values: body.rows}, spreadsheet, range, {
-      valueInputOption: 'RAW', insertDataOption: 'INSERT_ROWS'
+    return rxLocked_(() => {
+      const result = Sheets.Spreadsheets.Values.append({values: body.rows}, spreadsheet, range, {
+        valueInputOption: 'RAW', insertDataOption: 'INSERT_ROWS'
+      });
+      return {updated_rows: result.updates.updatedRows};
     });
-    return {updated_rows: result.updates.updatedRows};
   }
   if (body.operation === 'update' && /^'Входящие'![FGI](?:[2-9]|[1-9][0-9]{1,6})$/.test(range) &&
       rxRows_(body.rows, 1, 1) && typeof body.rows[0][0] === 'string' &&
@@ -73,6 +84,60 @@ function rxValues_(body, spreadsheet) {
     return {updated_rows: 1};
   }
   return {error: 'unsupported operation'};
+}
+
+function rxLocked_(work) {
+  const lock = LockService.getScriptLock();
+  lock.waitLock(5000);
+  try {
+    return work();
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function rxReplaceDiaryEvents_(spreadsheet, payload) {
+  if (!payload || !/^tg-[0-9]{1,37}-[0-9]{1,18}$/.test(payload.origin) ||
+      typeof payload.fallback !== 'string' || payload.fallback.length > 2000) return {error: 'bad request'};
+  const {origin, before, after, fallback} = payload;
+  if (![before, after].every(rows => Array.isArray(rows) && (rows.length === 0 || rxRows_(rows, 15, 40)) &&
+      rows.every(row => row[8] === origin && typeof row[11] === 'string' && row[11].startsWith(origin + '-e') &&
+        /^[0-9]+$/.test(row[11].slice(origin.length + 2))) &&
+      new Set(rows.map(row => row[11])).size === rows.length)) return {error: 'bad request'};
+
+  const get = range => Sheets.Spreadsheets.Values.get(spreadsheet, range, {
+    valueRenderOption: 'UNFORMATTED_VALUE'
+  }).values || [];
+  const inboxRows = get("'Входящие'!A2:A");
+  const source = inboxRows.findIndex(row => row[0] === origin);
+  if (source < 0 || inboxRows.slice(source + 1).some(row => row[0] === origin)) return {error: 'conflict'};
+  const events = get("'События'!A2:O").map((row, i) => ({row, index: i + 1}))
+    .filter(({row}) => row[8] === origin);
+  const fingerprint = rows => rows.map(row => JSON.stringify(Array.from({length: 15}, (_, i) => row[i] ?? ''))).sort();
+  const actual = JSON.stringify(fingerprint(events.map(event => event.row)));
+  if (actual === JSON.stringify(fingerprint(after))) return {updated_rows: after.length};
+  if (actual !== JSON.stringify(fingerprint(before))) return {error: 'conflict'};
+
+  const {sheets} = Sheets.Spreadsheets.get(spreadsheet, {fields: 'sheets(properties(sheetId,title))'});
+  const ids = new Map((sheets || []).map(({properties}) => [properties.title, properties.sheetId]));
+  if (!ids.has('События') || !ids.has('Входящие')) return {error: 'conflict'};
+  const diary = ids.get('События');
+  const cell = value => value === '' ? {} : {userEnteredValue: {
+    [typeof value === 'number' ? 'numberValue' : typeof value === 'boolean' ? 'boolValue' : 'stringValue']: value
+  }};
+  const setRow = (sheetId, rowIndex, columnIndex, values) => ({updateCells: {
+    start: {sheetId, rowIndex, columnIndex}, rows: [{values: values.map(cell)}], fields: 'userEnteredValue'
+  }});
+  const requests = events.map(({index}, i) => setRow(diary, index, 0, after[i] || Array(15).fill('')));
+  if (after.length > events.length) {
+    requests.push({appendCells: {
+      sheetId: diary, rows: after.slice(events.length).map(row => ({values: row.map(cell)})),
+      fields: 'userEnteredValue'
+    }});
+  }
+  requests.push(setRow(ids.get('Входящие'), source + 1, 6, [fallback]));
+  Sheets.Spreadsheets.batchUpdate({requests}, spreadsheet);
+  return {updated_rows: after.length};
 }
 
 function rxRows_(rows, columns, maximum) {

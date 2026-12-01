@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 
 import datetime as dt
-from dataclasses import replace
+from dataclasses import asdict, replace
 from hashlib import sha256
 import json
 import logging
@@ -17,7 +17,8 @@ import time
 from .ai_quota import AIQuota
 from .coaching import Coaching
 from .demo_checkout import DemoCheckout
-from .event_write import EVENTS, INBOX, EventWrite, EventWrites, inbox_index
+from .diary_review import DiaryAudits
+from .event_write import EVENTS, INBOX, EventWrite, EventWrites, inbox_index, row_fingerprints, stored_events
 from .group_face import GroupFace
 from .group_telegram import UPDATE_TYPES, GroupTelegram
 from .inbox_write import InboxPending, InboxWrites
@@ -52,6 +53,7 @@ TELEGRAM_INCIDENT_PAUSED = False
 LEDGER_REQUIRED = ("TRACKER_SPREADSHEET_ID",)
 LEDGER_UNAVAILABLE = "Запись в «БАЗУ» пока недоступна. Пришли сообщение заново после её подключения."
 EVENT_UNCONFIRMED = "Входящее сохранено. Запись в «События» ещё проверяю."
+DIARY_REVIEW_ATTEMPTS = 3
 EVENT_EXISTS = "С этим входящим уже связаны записи в «БАЗЕ»."
 MODEL_UNAVAILABLE = "Входящее сохранено. ИИ сейчас недоступен. Для ручной записи ответь на исходное сообщение командой /record."
 MODEL_LIMIT = "Входящее сохранено. Дневной лимит ИИ исчерпан. Для ручной записи ответь на исходное сообщение командой /record."
@@ -146,6 +148,7 @@ class Bot:
         self.provisioner = provisioner
         self.agent_name = "eRex"
         self.diary_reviewer = None
+        self.diary_audits = None
         self.diary_recovery = False
         self.groups = None
         self.quiet_groups = None
@@ -246,6 +249,9 @@ class Bot:
                 offset = self.get("offset", 0)
                 self.reconcile_inbox(offset)
                 self.reconcile_events(offset)
+                if self.diary_audits is not None:
+                    for update_id, phase, job in self.diary_audits.pending(offset):
+                        self.advance_diary_audit(update_id, phase, job)
                 if self.quiet_groups is not None:
                     self.quiet_groups.process(offset)
                 if self.operations is not None:
@@ -817,6 +823,16 @@ class Bot:
         source = "Telegram · голосовое" if mime == "audio/ogg" else "Telegram · фото" if mime else "Telegram · текст"
         file_ref = f"{origin}{suffix}" if media else ""
         idx = self.capture(origin, received, source, text, file_ref)
+        if self.diary_audits is not None and (audit := self.diary_audits.get(update_id)):
+            phase, job = audit
+            if phase == "awaiting":
+                if pending := self.event_writes.find(chat, update_id):
+                    self.answer_event(pending)
+                else:
+                    self.stage_diary_audit(update_id, job)
+            else:
+                self.advance_diary_audit(update_id, phase, job)
+            return
         cached = self.get("response")
         if cached and cached["update"] == update_id:
             if confirmed := cached.get("settled_origin"):
@@ -896,9 +912,14 @@ class Bot:
         sent = dt.datetime.fromtimestamp(message["date"], MOSCOW)
         image = (original.read_bytes(), mime) if mime in IMAGE_TYPES else None
         if local_rules:
-            instructions += "\n\nЛичные правила этой БАЗЫ (применять в рамках поддерживаемой схемы):\n" + "\n".join(
-                " ".join(str(value) for value in row if value != "") for row in local_rules
-            )
+            instructions += self.diary_rule_text("Личные правила этой БАЗЫ", local_rules)
+        if self.diary_audits is not None:
+            try:
+                manifest = self.sheets.diary_manifest()
+            except ProviderError:
+                raise InboxPending() from None
+            if manifest:
+                instructions += self.diary_rule_text("Манифест владельца", manifest)
         payload = {
             "channel": "private", "assistant": self.agent_name,
             "received_at_msk": received.isoformat(), "sent_at_msk": sent.isoformat(),
@@ -906,43 +927,201 @@ class Bot:
             "actions": [[key, *value[1:3]] for key, value in actions.items()],
             "previous_question": previous,
         }
-        unresolved = "Сохранила исходное сообщение. Запись в Дневник пока не подтверждена: сверка не завершилась."
-        attempts = 2 if self.diary_reviewer else 1
-        for attempt in range(attempts):
-            try:
-                plan = self.model.plan(instructions, payload, PLAN_SCHEMA, image)
-            except ProviderError as error:
-                if self.rules is not None and retryable(error) and not attempt:
-                    raise InboxPending() from None
-                response = ("Входящее сохранено. Уточни текстом, что нужно записать или найти."
-                            if error.status == "no plan" else MODEL_UNAVAILABLE)
-                self.reply(update_id, chat, unresolved if self.diary_reviewer else response, previous)
+        job = {
+            "chat": chat, "origin": origin, "input_origin": origin, "rules": instructions, "request": payload,
+            "received": received.isoformat(), "actions": actions, "revision": revision,
+            "image": [suffix, mime] if image else None, "correction": False,
+        }
+        try:
+            candidate = self.review_diary_plan(update_id, job, image, idx)
+        except ProviderError as error:
+            if self.diary_audits is not None:
+                self.fail_diary_audit(update_id, job, "проверка плана", str(error))
                 return
-            extracted_text = plan["extracted"] if image and plan["extracted"] else extracted
+            if self.rules is not None and retryable(error):
+                raise InboxPending() from None
+            response = ("Входящее сохранено. Уточни текстом, что нужно записать или найти."
+                        if error.status == "no plan" else MODEL_UNAVAILABLE)
+            self.reply(update_id, chat, response, previous)
+            return
+        batch = candidate["batch"]
+        if self.diary_audits is not None:
+            if batch:
+                self.diary_audits.save(update_id, "awaiting", candidate)
+                self.stage_diary_audit(update_id, candidate)
+            else:
+                self.diary_audits.save(update_id, "ready", candidate)
+                self.advance_diary_audit(update_id, "ready", candidate)
+        elif batch:
+            self.stage_batch(EventWrite(**batch))
+        else:
+            self.reply(update_id, chat, candidate["draft"], candidate["question"])
+
+    @staticmethod
+    def diary_rule_text(title, rows):
+        return "\n\n" + title + " (применять в рамках поддерживаемой схемы):\n" + "\n".join(
+            " ".join(str(value) for value in row if value != "") for row in rows
+        )
+
+    def review_diary_plan(self, update_id, job, image=None, inbox_row=None, feedback=""):
+        payload = job["request"]
+        previous = payload.get("previous_question")
+        received = dt.datetime.fromisoformat(job["received"])
+        sent = dt.datetime.fromisoformat(payload["sent_at_msk"])
+        attempts = DIARY_REVIEW_ATTEMPTS if self.diary_reviewer else 1
+        for attempt in range(attempts):
+            if (attempt or feedback) and self.allow_model():
+                break
+            plan = self.model.plan(job["rules"], {**payload, "review_feedback": feedback} if feedback else payload,
+                                   PLAN_SCHEMA, image)
+            extracted = plan["extracted"] if image and plan["extracted"] else payload["transcript"]
             batch, result, question, decision = self.prepare_plan(
-                update_id, chat, plan, origin, received, sent, text, extracted_text, actions, previous, revision
+                update_id, job["chat"], plan, job["input_origin"], received, sent, payload["text"],
+                extracted, job["actions"], previous, job["revision"],
             )
+            query_result = result if decision == "query" else ""
             if self.diary_reviewer:
                 if self.allow_model():
                     break
-                try:
-                    result, feedback = self.diary_reviewer.review(payload, plan, decision, batch, result, actions)
-                except ProviderError as error:
-                    logging.warning("Сверка ответа Дневника: %s", error)
-                    break
+                result, feedback = self.diary_reviewer.review(
+                    payload, plan, decision, batch, result, job["actions"], job["rules"],
+                )
                 if feedback:
-                    if not attempt and not self.allow_model():
-                        payload = {**payload, "review_feedback": feedback}
-                        continue
-                    break
-            if image and extracted_text:
-                self.sheets.update(f"'{INBOX}'!F{idx}", [[extracted_text]])
-            if batch:
-                self.stage_batch(replace(batch, confirmation=result) if self.diary_reviewer else batch)
-            else:
-                self.reply(update_id, chat, result, question)
+                    continue
+                if batch:
+                    batch = replace(batch, confirmation=result)
+            if image and extracted and inbox_row is not None:
+                self.sheets.update(f"'{INBOX}'!F{inbox_row}", [[extracted]])
+            return {**job, "origin": batch.origin if batch else job["origin"], "batch": asdict(batch) if batch else None,
+                    "draft": result, "question": question, "decision": decision,
+                    "continues": plan["continues"], "extracted": plan.get("extracted"), "query_result": query_result}
+        raise ProviderError("Дневник", "план не одобрен. " + feedback if feedback else "проверка плана недоступна")
+
+    def stage_diary_audit(self, update_id, job):
+        batch = EventWrite(**job["batch"])
+        if self.event_writes.stage(batch):
+            self.answer_event(batch)
+        else:
+            self.fail_diary_audit(update_id, job, "подготовка записи", "Этот исходник уже ожидает сверки.")
+
+    def advance_diary_audit(self, update_id, phase, job):
+        if phase in {"done", "awaiting", "alert_sending"}:
             return
-        self.reply(update_id, chat, unresolved, previous)
+        if phase == "sending":
+            self.fail_diary_audit(update_id, job, "доставка", "Telegram не подтвердил отправку.")
+            return
+        if phase == "alert":
+            self.deliver_diary_alert(update_id, job)
+            return
+        if phase == "ready":
+            self.deliver_diary_reply(update_id, job)
+            return
+        stage = "проверка отправленного ответа" if phase == "sent" else "исправление записи"
+        try:
+            actual = stored_events(self.sheets, job["origin"])
+            if phase == "repair":
+                self.apply_diary_repair(update_id, job, actual)
+            else:
+                self.audit_diary_reply(update_id, job, actual)
+        except (TelegramAccessRevoked, TelegramFloodWait):
+            raise
+        except ProviderError as error:
+            if self.diary_audits.get(update_id)[0] in {"alert_sending", "done"}:
+                raise
+            self.fail_diary_audit(update_id, job, stage, str(error))
+
+    def deliver_diary_reply(self, update_id, job):
+        prefix = ("Уточняю предыдущий ответ.\n" if job["correction"]
+                  else "Проверила запись после сбоя.\n" if job.get("recovered") else "")
+        expected = prefix + job["draft"]
+        self.diary_audits.save(update_id, "sending", job)
+        try:
+            receipt = self.telegram.message(job["chat"], expected)
+        except TelegramAccessRevoked:
+            raise
+        except TelegramFloodWait:
+            self.diary_audits.save(update_id, "ready", job)
+            raise
+        except ProviderError as error:
+            self.fail_diary_audit(update_id, job, "доставка", str(error))
+            return
+        chat = receipt.get("chat") if isinstance(receipt, dict) else None
+        if (not isinstance(chat, dict) or chat.get("id") != job["chat"]
+                or type(receipt.get("message_id")) is not int or receipt["message_id"] <= 0
+                or not isinstance(receipt.get("text"), str)):
+            self.fail_diary_audit(update_id, job, "доставка", "Telegram не вернул квитанцию личного сообщения.")
+            return
+        job = {**job, "receipt": {"message_id": receipt["message_id"], "text": receipt["text"]}, "expected": expected}
+        self.diary_audits.save(update_id, "sent", job)
+        self.put("question", job["question"])
+        self.advance_diary_audit(update_id, "sent", job)
+
+    def audit_diary_reply(self, update_id, job, actual):
+        if self.allow_model():
+            raise ProviderError("OpenAI", "delivery review unavailable")
+        receipt = job["receipt"]
+        feedback = self.diary_reviewer.delivery(job, actual, receipt)
+        expected_rows = (job["batch"] or {}).get("rows", [])
+        if row_fingerprints(actual) != row_fingerprints(expected_rows):
+            feedback += " Прочитанные строки отличаются от одобренных."
+        if receipt["text"] != job["expected"]:
+            feedback += " Telegram вернул текст, отличный от отправленного."
+        if not feedback:
+            self.finish_diary_audit(update_id, job)
+            return
+        if job["correction"]:
+            self.fail_diary_audit(update_id, job, "повторная проверка ответа", feedback.strip())
+            return
+        image = None
+        if job["image"]:
+            suffix, mime = job["image"]
+            try:
+                image = ((self.directory / (job["input_origin"] + suffix)).read_bytes(), mime)
+            except OSError:
+                raise ProviderError("Дневник", "исходное вложение недоступно") from None
+        candidate = self.review_diary_plan(update_id, job, image, feedback=feedback.strip())
+        if candidate["origin"] != job["origin"]:
+            raise ProviderError("Дневник", "изменилась привязка исходника")
+        candidate = {**candidate, "correction": True, "before": actual}
+        self.diary_audits.save(update_id, "repair", candidate)
+        self.advance_diary_audit(update_id, "repair", candidate)
+
+    def apply_diary_repair(self, update_id, job, actual):
+        rows = (job["batch"] or {}).get("rows", [])
+        if row_fingerprints(actual) != row_fingerprints(rows):
+            if row_fingerprints(actual) != row_fingerprints(job["before"]):
+                raise ProviderError("Дневник", "связанные строки изменились во время сверки")
+            try:
+                self.sheets.replace_diary_events(job["origin"], actual, rows, (job["batch"] or {}).get("fallback", ""))
+            except ProviderError:
+                if row_fingerprints(stored_events(self.sheets, job["origin"])) != row_fingerprints(rows):
+                    raise
+            if row_fingerprints(stored_events(self.sheets, job["origin"])) != row_fingerprints(rows):
+                raise ProviderError("Дневник", "обратное чтение исправления не совпало")
+        self.diary_audits.save(update_id, "ready", job)
+        self.deliver_diary_reply(update_id, job)
+
+    def finish_diary_audit(self, update_id, job):
+        self.event_writes.finish_update(job["chat"], update_id)
+        self.diary_audits.save(update_id, "done", {})
+
+    def fail_diary_audit(self, update_id, job, stage, reason):
+        logging.warning("Дневник: требуется разработчик, этап=%s, входящее=%s", stage, update_id)
+        info = {"stage": stage, "reason": reason, "chat": job["chat"], "origin": job["origin"]}
+        self.diary_audits.save(update_id, "alert", info)
+        self.deliver_diary_alert(update_id, info)
+
+    def deliver_diary_alert(self, update_id, job):
+        self.diary_audits.save(update_id, "alert_sending", job)
+        text = ("Марк, нужна проверка разработчика. Не смогла подтвердить обработку сообщения.\n"
+                f"Этап: {job['stage']}. {job['reason']}\n"
+                f"Исходник в БАЗЕ: {job['origin']}. Проверка: {update_id}.")
+        try:
+            self.telegram.message(self.owner, text)
+        except TelegramFloodWait:
+            self.diary_audits.save(update_id, "alert", job)
+            raise
+        self.finish_diary_audit(update_id, job)
 
     def prepare_plan(self, update_id, chat, plan, origin, received, sent, text, extracted, actions, previous, revision):
         parent = previous if previous and plan["continues"] else None
@@ -962,7 +1141,10 @@ class Bot:
                 case "record":
                     batch = self.record_batch(update_id, chat, plan["events"], event_source, event_received,
                                               actions, keep_question, revision)
-                    result = self.diary_confirmation(batch.rows) if self.diary_reviewer else ""
+                    if self.diary_reviewer:
+                        result = plan["message"] or self.diary_confirmation(batch.rows)
+                    else:
+                        result = ""
                 case "query":
                     result = summarize_query(self.sheets.read(f"'{EVENTS}'!A2:O"), actions, plan["query"], sent.date())
                 case "clarify":
@@ -1037,14 +1219,21 @@ class Bot:
         return result
 
     def answer_event(self, batch):
+        audit = self.diary_audits.get(batch.update_id) if self.diary_audits is not None else None
         incident = self.event_writes.incident(batch) if self.diary_recovery else None
         if incident and incident[1] == "needs_review":
+            if audit:
+                self.fail_diary_audit(batch.update_id, audit[1], "запись в БАЗУ", "Связанные строки не подтверждены.")
+                return
             self.reply(batch.update_id, batch.user, "Сохранила сообщение. Запись в Дневник пока не подтверждена. "
                        "Зафиксировала сбой для проверки.", batch.question)
             return
         result = self.verify_event(batch, self.sheets)
         text = EVENT_UNCONFIRMED
         if result == "verified":
+            if audit:
+                self.deliver_verified_diary(batch, audit[1], recovered=bool(incident))
+                return
             if self.diary_recovery:
                 self.event_writes.record_verified(batch, int(time.time()))
                 text = self.verified_diary_reply(batch, recovered=bool(incident))
@@ -1054,10 +1243,19 @@ class Bot:
             text = EVENT_EXISTS
         elif self.diary_recovery:
             cause, state, _ = self.event_writes.incident(batch)
+            if audit and state == "needs_review":
+                self.fail_diary_audit(batch.update_id, audit[1], "запись в БАЗУ", cause)
+                return
             context = " Связь с Google-таблицей прервалась." if cause.startswith("Apps Script:") else ""
             status = " Повторю проверку автоматически." if state == "queued" else " Зафиксировала сбой для проверки."
             text = "Сохранила сообщение. Запись в Дневник пока не подтверждена." + context + status
         self.reply(batch.update_id, batch.user, text, batch.question, settled_origin=batch.origin if result else None)
+
+    def deliver_verified_diary(self, batch, job, *, recovered):
+        self.event_writes.record_verified(batch, int(time.time()))
+        job = {**job, "recovered": recovered}
+        self.diary_audits.save(batch.update_id, "ready", job)
+        self.advance_diary_audit(batch.update_id, "ready", job)
 
     def verified_diary_reply(self, batch, *, recovered):
         if batch.confirmation:
@@ -1081,10 +1279,20 @@ class Bot:
                 continue
             if sheets is None:
                 continue
+            audit = self.diary_audits.get(batch.update_id) if self.diary_audits is not None else None
+            if audit and audit[0] != "awaiting":
+                continue
             incident = self.event_writes.incident(batch) if self.diary_recovery else None
             if incident and incident[1] == "queued" and not self.event_writes.claim_recovery(batch, now):
                 continue
             result = "verified" if incident and incident[1] == "verified" else self.verify_event(batch, sheets)
+            if audit:
+                _, job = audit
+                if result == "verified":
+                    self.deliver_verified_diary(batch, job, recovered=True)
+                elif (failure := self.event_writes.incident(batch)) and failure[1] == "needs_review":
+                    self.fail_diary_audit(batch.update_id, job, "запись в БАЗУ", failure[0])
+                continue
             if not result:
                 continue
             text = self.event_confirmation(batch.rows) if result == "verified" else EVENT_EXISTS

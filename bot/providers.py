@@ -231,7 +231,7 @@ class ScriptSheets:
             raise self.rejected(operation, "response", "invalid response") from None
         if not isinstance(result, dict) or "error" in result:
             codes = {"denied": "access denied", "request failed": "execution failed",
-                     "unsupported operation": "unsupported operation", "bad request": "bad request"}
+                     "unsupported operation": "unsupported operation", "bad request": "bad request", "conflict": "diary conflict"}
             code = result.get("error") if isinstance(result, dict) else None
             status = codes.get(code, "unspecified") if isinstance(code, str) else "unspecified"
             raise self.rejected(operation, "response", f"operation rejected ({status})")
@@ -253,6 +253,25 @@ class ScriptSheets:
         result = self.call("update", area, values)
         if result.get("updated_rows") != len(values):
             raise ProviderError("Apps Script", "update not confirmed")
+
+
+    def diary_manifest(self):
+        try:
+            values = self.call("manifest", "'Манифест'!A1:D50").get("values")
+        except BridgeError as error:
+            if error.status != "operation rejected (unsupported operation)":
+                raise
+            return []
+        if not isinstance(values, list) or any(not isinstance(row, list) for row in values):
+            raise ProviderError("Apps Script", "invalid manifest")
+        return values
+
+    def replace_diary_events(self, origin, before, after, fallback):
+        before = [[row[i] if i < len(row) else "" for i in range(15)] for row in before]
+        result = self.call("replace_diary_events", "'События'!A:O",
+                           {"origin": origin, "before": before, "after": after, "fallback": fallback})
+        if result.get("updated_rows") != len(after):
+            raise ProviderError("Apps Script", "diary replacement not confirmed")
 
 
 class Model:

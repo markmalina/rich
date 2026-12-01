@@ -6,7 +6,7 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import Mock
 
-from .diary_review import DiaryReviewer
+from .diary_review import DiaryAudits, DiaryReviewer
 from .main import Bot
 from .providers import ProviderError
 from .test_tracker import FakeGoogle, NOW, event
@@ -20,6 +20,11 @@ class DiaryReviewTest(unittest.TestCase):
         self.addCleanup(self.bot.db.close)
         self.bot.diary_recovery = True
         self.bot.diary_reviewer = DiaryReviewer(self.critic, "Review fixtures")
+        self.bot.diary_audits = DiaryAudits(self.bot.db)
+        self.sheets.diary_manifest = Mock(return_value=[["Прогулки записывать в километрах"]])
+        self.telegram.message.side_effect = lambda chat, text: {
+            "chat": {"id": chat}, "text": text, "message_id": self.telegram.message.call_count,
+        }
         self.bot.agent_name = "Катрин"
         self.message = {"chat": {"id": 7}, "from": {"id": 7}, "message_id": 41,
                         "text": "Сделал 15 отжиманий", "date": int(NOW.timestamp())}
@@ -35,8 +40,13 @@ class DiaryReviewTest(unittest.TestCase):
 
         def verify_candidate(instructions, payload, schema):
             self.assertEqual(len(self.sheets.inbox), 1)
-            self.assertFalse(self.sheets.events)
             self.assertEqual(payload["text"], self.message["text"])
+            self.assertIn("Прогулки записывать в километрах", instructions)
+            if payload["phase"] == "after_delivery":
+                self.assertEqual(payload["telegram_text"], reply)
+                self.assertEqual(payload["stored_rows"][0]["quantity"], 15)
+                return {"verdict": "accept", "feedback": "", "reply": ""}
+            self.assertFalse(self.sheets.events)
             self.assertEqual(payload["planned_rows"][0]["duration_minutes"], "")
             if payload["planned_rows"][0]["quantity"] == 10:
                 return {"verdict": "revise", "feedback": "В исходнике 15 отжиманий.", "reply": ""}
@@ -47,19 +57,22 @@ class DiaryReviewTest(unittest.TestCase):
         self.bot.dispatch(41, self.message, NOW)
 
         self.assertEqual(self.model.plan.call_count, 2)
-        self.assertEqual(self.critic.plan.call_count, 2)
+        self.assertEqual(self.critic.plan.call_count, 3)
+        self.assertEqual(self.telegram.message.call_count, 1)
         self.assertEqual(self.model.plan.call_args.args[1]["review_feedback"], "В исходнике 15 отжиманий.")
         self.assertEqual([row[4] for row in self.sheets.events], [15])
         self.assertEqual(self.telegram.message.call_args.args, (7, reply))
 
-    def test_two_rejections_preserve_only_source(self):
+    def test_repeated_rejections_preserve_only_source_and_notify_developer(self):
         self.model.plan.return_value = self.plan(10)
         self.critic.plan.return_value = {"verdict": "revise", "feedback": "Число отличается.", "reply": ""}
         self.bot.dispatch(41, self.message, NOW)
-        self.assertEqual(self.critic.plan.call_count, 2)
+        self.assertEqual(self.critic.plan.call_count, 3)
         self.assertEqual(len(self.sheets.inbox), 1)
         self.assertFalse(self.sheets.events)
-        self.assertIn("пока не подтверждена", self.telegram.message.call_args.args[1])
+        self.assertIn("нужна проверка разработчика", self.telegram.message.call_args.args[1])
+        self.assertEqual(self.telegram.message.call_args.args[0], 7)
+        self.assertEqual(self.bot.diary_audits.get(41), ("done", {}))
 
     def test_unavailable_critic_stops_before_writing_events(self):
         self.model.plan.return_value = self.plan(15)
@@ -68,7 +81,7 @@ class DiaryReviewTest(unittest.TestCase):
         self.assertEqual(self.critic.plan.call_count, 1)
         self.assertEqual(len(self.sheets.inbox), 1)
         self.assertFalse(self.sheets.events)
-        self.assertIn("сверка не завершилась", self.telegram.message.call_args.args[1])
+        self.assertIn("проверка плана", self.telegram.message.call_args.args[1])
 
     def test_recovery_keeps_reviewed_reply_but_sends_it_only_after_readback(self):
         self.model.plan.return_value = self.plan(15)
@@ -91,4 +104,92 @@ class DiaryReviewTest(unittest.TestCase):
         self.bot.reconcile_events(42)
         self.assertEqual(self.telegram.message.call_args.args[1], "Проверила запись после сбоя.\n" + reply)
         self.assertEqual(len(self.sheets.events), 1)
-        self.critic.plan.assert_called_once()
+        self.assertEqual(self.critic.plan.call_count, 2)
+        self.assertEqual(self.critic.plan.call_args.args[1]["phase"], "after_delivery")
+
+
+    def test_post_delivery_rejection_repairs_exact_source_and_verifies_correction(self):
+        self.model.plan.side_effect = [self.plan(10), self.plan(15)]
+        first_reply = "Записала 10 отжиманий."
+        correction = "Записала 15 отжиманий."
+
+        def critic(instructions, payload, schema):
+            if payload["phase"] == "before_write":
+                amount = payload["planned_rows"][0]["quantity"]
+                self.assertEqual([row[4] for row in self.sheets.events], [] if amount == 10 else [10])
+                return {"verdict": "accept", "feedback": "", "reply": first_reply if amount == 10 else correction}
+            if payload["stored_rows"][0]["quantity"] == 10:
+                self.assertEqual(payload["telegram_text"], first_reply)
+                return {"verdict": "revise", "feedback": "В исходнике 15 отжиманий.", "reply": ""}
+            self.assertEqual(payload["telegram_text"], "Уточняю предыдущий ответ.\n" + correction)
+            return {"verdict": "accept", "feedback": "", "reply": ""}
+
+        self.critic.plan.side_effect = critic
+
+        def replace(origin, before, after, fallback):
+            self.assertEqual(origin, "tg-7-41")
+            self.assertEqual(before, self.sheets.events)
+            self.assertEqual(len(after), 1)
+            self.sheets.events[:] = after
+            # The bridge applied the change, then its HTTP response was lost.
+            raise ProviderError("Apps Script", "connection")
+
+        self.sheets.replace_diary_events = Mock(side_effect=replace)
+        self.bot.dispatch(41, self.message, NOW)
+        self.assertEqual([row[4] for row in self.sheets.events], [15])
+        self.assertEqual(len(self.sheets.inbox), 1)
+        self.assertEqual(self.telegram.message.call_count, 2)
+        self.assertEqual(self.critic.plan.call_count, 4)
+        self.sheets.replace_diary_events.assert_called_once()
+        self.assertEqual(self.bot.diary_audits.get(41), ("done", {}))
+
+    def test_telegram_receipt_mismatch_repairs_reply_with_same_rows(self):
+        self.model.plan.return_value = self.plan(15)
+        good = "Записала 15 отжиманий."
+        self.critic.plan.return_value = {"verdict": "accept", "feedback": "", "reply": good}
+        self.telegram.message.side_effect = [
+            {"chat": {"id": 7}, "text": "Записала 10 отжиманий.", "message_id": 1},
+            {"chat": {"id": 7}, "text": "Уточняю предыдущий ответ.\n" + good, "message_id": 2},
+        ]
+        self.sheets.replace_diary_events = Mock()
+        self.bot.dispatch(41, self.message, NOW)
+        self.sheets.replace_diary_events.assert_not_called()
+        self.assertEqual(self.model.plan.call_count, 2)
+        self.assertEqual([row[4] for row in self.sheets.events], [15])
+        self.assertEqual(self.telegram.message.call_count, 2)
+        self.assertEqual(self.bot.diary_audits.get(41), ("done", {}))
+
+    def test_exhausted_post_delivery_repair_notifies_developer_without_false_confirmation(self):
+        self.model.plan.side_effect = [self.plan(10), self.plan(15)]
+        self.critic.plan.side_effect = [
+            {"verdict": "accept", "feedback": "", "reply": "Записала 10 отжиманий."},
+            {"verdict": "revise", "feedback": "Должно быть 15.", "reply": ""},
+            {"verdict": "accept", "feedback": "", "reply": "Записала 15 отжиманий."},
+        ]
+        self.sheets.replace_diary_events = Mock(side_effect=ProviderError("Apps Script", "unsupported operation"))
+        self.bot.dispatch(41, self.message, NOW)
+        self.bot.dispatch(41, self.message, NOW)
+        self.assertEqual([row[4] for row in self.sheets.events], [10])
+        self.assertEqual(self.telegram.message.call_count, 2)
+        self.assertIn("исправление записи", self.telegram.message.call_args.args[1])
+        self.assertNotIn("Записала 15", self.telegram.message.call_args.args[1])
+        self.assertEqual(self.bot.diary_audits.get(41), ("done", {}))
+
+    def test_restart_after_receipt_resumes_audit_without_resending(self):
+        self.model.plan.return_value = self.plan(15)
+        accepted = {"verdict": "accept", "feedback": "", "reply": "Записала 15 отжиманий."}
+        self.critic.plan.side_effect = [accepted, SystemExit()]
+        with self.assertRaises(SystemExit):
+            self.bot.dispatch(41, self.message, NOW)
+        self.assertEqual(self.bot.diary_audits.get(41)[0], "sent")
+        self.critic.plan.side_effect = None
+        self.critic.plan.return_value = accepted
+        recovered = Bot(self.telegram, self.sheets, self.model, self.directory, 7)
+        self.addCleanup(recovered.db.close)
+        recovered.diary_recovery = True
+        recovered.diary_reviewer = self.bot.diary_reviewer
+        recovered.diary_audits = DiaryAudits(recovered.db)
+        recovered.dispatch(41, self.message, NOW)
+        self.assertEqual(self.telegram.message.call_count, 1)
+        self.assertEqual([row[4] for row in self.sheets.events], [15])
+        self.assertEqual(recovered.diary_audits.get(41), ("done", {}))
