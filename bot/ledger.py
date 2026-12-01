@@ -247,11 +247,9 @@ def ledger_rows(events, origin, received, actions, default_weight):
         exercise = value_at(actions.get(action, []), 6) == "Физические упражнения"
         met = met_number(event["met"]) if exercise else None
         weight = met_number(event["body_weight_kg"]) if exercise else None
-        if exercise and duration is None:
-            duration = 1
         result.append(row(action, event["quantity"], units, event["resource"], event["account"],
                           event["party"], duration, met, weight, event["face_text"] or ""))
-        if exercise:
+        if exercise and duration is not None:
             intensity = met or met_number(value_at(actions[action], 3))
             estimate_weight = weight or met_number(default_weight)
             calories = None

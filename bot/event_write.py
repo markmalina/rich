@@ -40,6 +40,7 @@ class EventWrite:
     question: dict | None
     sent: bool = False
     rules_revision: str | None = None
+    confirmation: str | None = None
 
 
 class EventWrites:
@@ -60,6 +61,8 @@ class EventWrites:
             self.db.execute("ALTER TABLE event_writes ADD COLUMN queued_at INTEGER")
         if "rules_revision" not in columns:
             self.db.execute("ALTER TABLE event_writes ADD COLUMN rules_revision TEXT")
+        if "confirmation" not in columns:
+            self.db.execute("ALTER TABLE event_writes ADD COLUMN confirmation TEXT")
         self.db.execute("UPDATE event_writes SET queued_at=CAST(strftime('%s','now') AS INTEGER) WHERE queued_at IS NULL")
         self.db.execute("""
             CREATE TABLE IF NOT EXISTS diary_write_incidents (
@@ -73,13 +76,13 @@ class EventWrites:
 
     @staticmethod
     def decode(row):
-        user, origin, update_id, spreadsheet, rows, fallback, question, sent, revision = row
+        user, origin, update_id, spreadsheet, rows, fallback, question, sent, revision, confirmation = row
         return EventWrite(user, origin, update_id, spreadsheet, json.loads(rows), fallback, json.loads(question),
-                          bool(sent), revision)
+                          bool(sent), revision, confirmation)
 
     def find(self, user, update_id):
         row = self.db.execute("""
-            SELECT user, origin, update_id, spreadsheet, rows, fallback, question, sent, rules_revision
+            SELECT user, origin, update_id, spreadsheet, rows, fallback, question, sent, rules_revision, confirmation
             FROM event_writes WHERE user = ? AND update_id = ?
         """, (user, update_id)).fetchone()
         return self.decode(row) if row else None
@@ -93,16 +96,16 @@ class EventWrites:
         with self.db:
             saved = self.db.execute("""
                 INSERT INTO event_writes (user, origin, update_id, spreadsheet, rows, fallback, question,
-                                          rules_revision, queued_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, CAST(strftime('%s','now') AS INTEGER))
+                                          rules_revision, confirmation, queued_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, CAST(strftime('%s','now') AS INTEGER))
                 ON CONFLICT(user, origin) DO NOTHING
             """, (batch.user, batch.origin, batch.update_id, batch.spreadsheet, json.dumps(batch.rows),
-                  batch.fallback, json.dumps(batch.question), batch.rules_revision))
+                  batch.fallback, json.dumps(batch.question), batch.rules_revision, batch.confirmation))
         return bool(saved.rowcount)
 
     def due(self, offset, now):
         return [self.decode(row) for row in self.db.execute("""
-            SELECT user, origin, update_id, spreadsheet, rows, fallback, question, sent, rules_revision
+            SELECT user, origin, update_id, spreadsheet, rows, fallback, question, sent, rules_revision, confirmation
             FROM event_writes AS pending WHERE update_id < ? AND next_check <= ? AND origin NOT GLOB 'tgg-*'
               AND NOT EXISTS (SELECT 1 FROM diary_write_incidents AS incident
                               WHERE incident.user = pending.user AND incident.update_id = pending.update_id

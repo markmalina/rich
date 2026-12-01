@@ -112,7 +112,7 @@ class LedgerTest(unittest.TestCase):
     def test_exercise_and_query_keep_event_time(self):
         rows, fallback = ledger_rows([
             event("fact", action="Яблоко", quantity=1, time="10:00"),
-            event("activity", action="Отжимание", quantity=15, body_weight_kg=79),
+            event("activity", action="Отжимание", quantity=15, body_weight_kg=79, duration=1),
         ], "tg-7-3", NOW, ACTIONS, 60)
         self.assertEqual(rows[0][0:2], ["23.11.2026", "10:00:00"])
         self.assertEqual(fallback, "|tg-7-3-e2|")
@@ -122,6 +122,13 @@ class LedgerTest(unittest.TestCase):
         text = summarize_query(rows, ACTIONS, query, NOW.date())
         self.assertIn("Яблоко", text)
         self.assertNotIn("Отжимание", text)
+
+    def test_activity_with_missing_duration_keeps_the_fact_and_omits_energy_estimate(self):
+        rows, _ = ledger_rows([
+            event("activity", action="Отжимание", quantity=15, body_weight_kg=79),
+        ], "tg-7-10", NOW, ACTIONS, 79)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0][3:7], ["Отжимание", 15, "повт.", ""])
 
     def test_thank_you_only_creates_a_row_when_reported(self):
         for reported, count in [(True, 2), (False, 1)]:
