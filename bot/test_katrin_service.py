@@ -18,6 +18,16 @@ SERVICE = {"RAILWAY_SERVICE_NAME": "katrin-bot"}
 PILOT = {**SERVICE, "TRACKER_PILOT": "1", BOT_USERNAME: "KatrinMalinBot"}
 
 
+def personal_env(root):
+    return {**PILOT, katrin_service.ACTIVE_BOT: katrin_service.MAIN_BOT,
+            "TRACKER_DATA_DIR": root, "TRACKER_OWNER_ID": "7", "TRACKER_SPREADSHEET_ID": "owner-book",
+            "KATRIN_PRECHECK_WORKBOOK_ID": "owner-book", "KATRIN_PERSONAL_TEST_BOOK": "test-book",
+            "KATRIN_PERSONAL_TEST_TEXT": "fixture",
+            "KATRIN_PERSONAL_START_AT": "1796137200", KATRIN_TOKEN: "fixture",
+            "OPENAI_API_KEY": "fixture", "KATRIN_PRECHECK_BRIDGE_URL": "fixture",
+            "KATRIN_PRECHECK_BRIDGE_TOKEN": "fixture"}
+
+
 class KatrinServiceTests(unittest.TestCase):
     def setUp(self):
         self.enterContext(patch.dict(sys.modules, requests=MagicMock()))
@@ -197,13 +207,7 @@ class KatrinServiceTests(unittest.TestCase):
 
     def test_personal_runner_checks_old_owner_and_uses_only_the_primary_route(self):
         with TemporaryDirectory() as root:
-            env = {**PILOT, katrin_service.ACTIVE_BOT: katrin_service.MAIN_BOT,
-                   "TRACKER_DATA_DIR": root, "TRACKER_OWNER_ID": "7", "TRACKER_SPREADSHEET_ID": "owner-book",
-                   "KATRIN_PRECHECK_WORKBOOK_ID": "owner-book", "KATRIN_PERSONAL_TEST_BOOK": "test-book",
-                   "KATRIN_PERSONAL_TEST_TEXT": "fixture",
-                   "KATRIN_PERSONAL_START_AT": "1796137200", KATRIN_TOKEN: "fixture",
-                   "OPENAI_API_KEY": "fixture", "KATRIN_PRECHECK_BRIDGE_URL": "fixture",
-                   "KATRIN_PRECHECK_BRIDGE_TOKEN": "fixture"}
+            env = personal_env(root)
             sheets = self.enterContext(patch.object(katrin_service, "ScriptSheets")).return_value
             sheets.read.return_value = [["tg-7-10"]]
             self.enterContext(patch.object(katrin_service.worker, "verify_ledger_schema"))
@@ -225,6 +229,50 @@ class KatrinServiceTests(unittest.TestCase):
                                  {"personal_since": 1796137200, "personal_test_text": None})
                 self.assertEqual(verify.call_count, 2)
                 self.assertEqual(verify.call_args.args[1], katrin_service.MAIN_BOT)
+
+    def test_personal_startup_retries_only_timed_out_read_before_polling(self):
+        sheets = self.enterContext(patch.object(katrin_service, "ScriptSheets")).return_value
+        timeout = ProviderError("Apps Script", "connection", transport="ReadTimeout")
+        sheets.read.side_effect = [
+            [katrin_service.worker.INBOX_HEADERS], timeout, [["ID входящего"]], [], [["tg-7-10"]],
+        ]
+        sleep = self.enterContext(patch.object(katrin_service, "sleep"))
+        verify = self.enterContext(patch.object(katrin_service, "verify_telegram", return_value={"id": 29}))
+        run = self.enterContext(patch.object(katrin_service.worker.Bot, "run"))
+        with TemporaryDirectory() as root:
+            self.assertEqual(katrin_service.run_personal_route(personal_env(root), "live"), "stopped")
+        self.assertEqual([call.args[0] for call in sheets.read.call_args_list],
+                         ["'Входящие'!A1:H1", "'События'!I1", "'События'!I1", katrin_service.LOCAL_RULES,
+                          "'Входящие'!A2:A"])
+        sleep.assert_called_once_with(20)
+        verify.assert_called_once()
+        run.assert_called_once()
+
+    def test_personal_startup_stops_after_second_timeout_or_first_denial(self):
+        for errors in ([503, 503], [401], [403], ["operation rejected (access denied)"]):
+            with self.subTest(errors=errors), TemporaryDirectory() as root, \
+                    patch.object(katrin_service, "ScriptSheets") as sheets, patch.object(katrin_service, "sleep") as sleep, \
+                    patch.object(katrin_service, "verify_telegram") as verify, patch.object(katrin_service.worker.Bot, "run") as run:
+                sheets.return_value.read.side_effect = [ProviderError("Apps Script", status) for status in errors]
+                self.assertEqual(katrin_service.run_personal_route(personal_env(root), "live"),
+                                 "startup_provider_unavailable")
+                self.assertEqual(sheets.return_value.read.call_count, len(errors))
+                self.assertEqual(sleep.call_count, len(errors) - 1)
+                verify.assert_not_called()
+                run.assert_not_called()
+
+    def test_personal_worker_failure_does_not_repeat_bootstrap_or_processing(self):
+        sheets = self.enterContext(patch.object(katrin_service, "ScriptSheets")).return_value
+        sheets.read.side_effect = [[katrin_service.worker.INBOX_HEADERS], [["ID входящего"]], [], [["tg-7-10"]]]
+        sleep = self.enterContext(patch.object(katrin_service, "sleep"))
+        verify = self.enterContext(patch.object(katrin_service, "verify_telegram", return_value={"id": 29}))
+        run = self.enterContext(patch.object(katrin_service.worker.Bot, "run", side_effect=ProviderError("Apps Script", 503)))
+        with TemporaryDirectory() as root:
+            self.assertEqual(katrin_service.run_personal_route(personal_env(root), "live"), "polling_provider_unavailable")
+        self.assertEqual(sheets.read.call_count, 4)
+        verify.assert_called_once()
+        run.assert_called_once()
+        sleep.assert_not_called()
 
     def test_personal_poll_only_processes_new_private_owner_messages_and_retries_once(self):
         with TemporaryDirectory() as root:

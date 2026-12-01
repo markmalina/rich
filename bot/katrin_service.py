@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import re
 from threading import Event
+from time import sleep
 
 from . import katrin_preflight, main as worker
 from .diary_review import DiaryAudits, DiaryReviewer
@@ -274,6 +275,23 @@ def run_polling_route(env):
     return "stopped"
 
 
+class StartupWorkbook:
+    """Retry only the specific read-only preflight call; never replay the worker."""
+
+    def __init__(self, sheets):
+        self.sheets = sheets
+
+    def read(self, area):
+        for attempt in (1, 2):
+            try:
+                return self.sheets.read(area)
+            except ProviderError as error:
+                logging.warning("Katrin personal startup: workbook read %s, attempt %s: %s", area, attempt, error)
+                if attempt == 2 or not worker.retryable(error):
+                    raise
+                sleep(max(20, getattr(error, "retry_after", 0)))
+
+
 def run_personal_route(env, mode):
     import fcntl
     import requests
@@ -308,12 +326,14 @@ def run_personal_route(env, mode):
         data.mkdir(mode=0o700, exist_ok=True)
         with requests.Session() as session, requests.Session() as telegram_session:
             telegram_session.max_redirects = 0
+            phase = "startup"
             try:
                 sheets = ScriptSheets(session, env["KATRIN_PRECHECK_BRIDGE_URL"], env["KATRIN_PRECHECK_BRIDGE_TOKEN"], target)
-                worker.verify_ledger_schema(sheets)
-                read_manifest_range(sheets, LOCAL_RULES)
+                startup = StartupWorkbook(sheets)
+                worker.verify_ledger_schema(startup)
+                read_manifest_range(startup, LOCAL_RULES)
                 if mode == "live" and not any(
-                        row and str(row[0]).startswith(f"tg-{profile}-") for row in sheets.read("'Входящие'!A2:A")):
+                        row and str(row[0]).startswith(f"tg-{profile}-") for row in startup.read("'Входящие'!A2:A")):
                     return "owner_history_unconfirmed"
                 telegram = Telegram(telegram_session, env[KATRIN_TOKEN], state_dir=root)
                 account = verify_telegram(telegram, MAIN_BOT)
@@ -335,13 +355,14 @@ def run_personal_route(env, mode):
                     bot.agent_name = "Катрин"
                     bot.diary_recovery = True
                     logging.info("Katrin personal: %s profile, workbook and manifest verified", mode)
+                    phase = "polling"
                     bot.run(personal_since=int(since), personal_test_text=test_text)
             except (TelegramAccessRevoked, TelegramPollConflict) as error:
                 hold.touch(mode=0o600, exist_ok=True)
                 return f"http_{error.status}"
             except ProviderError as error:
-                logging.warning("Katrin personal: %s", error)
-                return "provider_unavailable"
+                logging.warning("Katrin personal %s: %s", phase, error)
+                return f"{phase}_provider_unavailable"
     return "stopped"
 
 

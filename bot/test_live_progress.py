@@ -7,7 +7,7 @@ from tempfile import TemporaryDirectory
 from threading import Condition
 from types import SimpleNamespace
 import unittest
-from unittest.mock import MagicMock, Mock, patch
+from unittest.mock import DEFAULT, MagicMock, Mock, patch
 
 from .diary_review import DiaryAudits, DiaryReviewer
 from .live_progress import FINISHED, LiveProgress
@@ -24,6 +24,7 @@ class LiveDiaryTest(unittest.TestCase):
         self.updates = Condition()
         self.calls = []
         self.messages = {}
+        self.lose_rich_receipt = False
         next_id = 100
 
         def request(method, url, *, json, **options):
@@ -35,19 +36,18 @@ class LiveDiaryTest(unittest.TestCase):
                 self.updates.notify_all()
             if name == "sendChatAction":
                 result = True
-            elif name == "sendMessage":
+            elif name in {"sendMessage", "sendRichMessage"}:
                 next_id += 1
-                result = {"message_id": next_id, "chat": {"id": json["chat_id"]}, "text": json["text"]}
+                field = "rich_message" if name == "sendRichMessage" else "text"
+                result = {"message_id": next_id, "chat": {"id": json["chat_id"]}, field: json[field]}
                 self.messages[next_id] = result.copy()
+                if name == "sendRichMessage" and self.lose_rich_receipt:
+                    raise OSError("the table reached Telegram before the connection dropped")
             else:
                 self.assertEqual(name, "editMessageText")
                 result = self.messages[json["message_id"]]
                 self.assertEqual(result["chat"]["id"], json["chat_id"])
-                if "rich_message" in json:
-                    result.pop("text", None)
-                    result["rich_message"] = json["rich_message"]
-                else:
-                    result["text"] = json["text"]
+                result["text"] = json["text"]
             return Mock(ok=True, status_code=200, json=Mock(return_value={"ok": True, "result": result}))
 
         def session():
@@ -147,7 +147,7 @@ class LiveDiaryTest(unittest.TestCase):
         self.process(voice)
         self.assertEqual(self.visible(), delivered)
 
-    def test_receipt_table_replaces_the_existing_progress_message(self):
+    def process_receipt_table_twice(self):
         image = b"\xff\xd8\xffsynthetic receipt"
         update = self.update(photo=[{"file_id": "test-photo", "file_size": len(image)}])
         final = "Записала покупку."
@@ -160,15 +160,65 @@ class LiveDiaryTest(unittest.TestCase):
         self.critic.plan.return_value = {"verdict": "accept", "feedback": "", "reply": final}
         with patch.object(self.telegram, "media", return_value=image):
             self.process(update)
+            self.process(update)
 
-        messages = list(self.messages.values())
-        self.assertEqual(len(messages), 1)
-        self.assertEqual(self.visible()[-1][0], "editMessageText")
-        self.assertEqual(self.visible()[-1][1]["message_id"], messages[0]["message_id"])
-        self.assertEqual(messages[0]["rich_message"]["blocks"][1]["cells"][1][0]["text"], "Хлеб")
+    def test_native_receipt_table_is_sent_after_finishing_the_progress_card(self):
+        self.process_receipt_table_twice()
+        card, answer = self.messages.values()
+        self.assertNotEqual(card["message_id"], answer["message_id"])
+        self.assertEqual((card["chat"]["id"], answer["chat"]["id"]), (7, 7))
+        self.assertEqual(card["text"], FINISHED)
+        self.assertEqual(answer["rich_message"]["blocks"][1]["cells"][1][0]["text"], "Хлеб")
+        edits, delivery = self.visible()[-2:]
+        self.assertEqual(edits, ("editMessageText", {"chat_id": 7, "message_id": card["message_id"], "text": FINISHED}))
+        self.assertEqual((delivery[0], delivery[1]["message_thread_id"]), ("sendRichMessage", 9))
         self.assertEqual(self.critic.plan.call_args.args[1]["telegram_receipt_table"][1][0], "Хлеб")
         self.assertEqual(self.bot.diary_audits.get(41), ("done", {}))
         self.assertIsNone(self.bot.live_progress.pending(7, 41))
+
+    def test_receipt_shows_current_stage_while_each_external_operation_is_pending(self):
+        capture = self.bot.capture
+        verify_event = self.bot.verify_event
+
+        def capture_photo(*args, **kwargs):
+            self.wait_for_edit("сохраняю сообщение с фото во «входящих»")
+            return capture(*args, **kwargs)
+
+        def recognize(*args, **kwargs):
+            self.wait_for_edit("распознаю изображение")
+            return DEFAULT
+
+        def review(instructions, payload, *args):
+            if payload["phase"] == "before_write":
+                self.wait_for_edit("проверяю позиции и итог по фото чека")
+            return DEFAULT
+
+        def verify_purchase(*args, **kwargs):
+            self.wait_for_edit("записываю и сверяю покупку в дневнике")
+            return verify_event(*args, **kwargs)
+
+        self.model.plan.side_effect = recognize
+        self.critic.plan.side_effect = review
+        with patch.object(self.bot, "capture", side_effect=capture_photo), \
+                patch.object(self.bot, "verify_event", side_effect=verify_purchase) as verify:
+            self.process_receipt_table_twice()
+        verify.assert_called_once()
+
+    def test_lost_native_table_receipt_keeps_one_final_table_and_one_status(self):
+        self.lose_rich_receipt = True
+        self.process_receipt_table_twice()
+        self.assertEqual([name for name, _ in self.visible() if name.startswith("send")],
+                         ["sendMessage", "sendRichMessage", "sendMessage"])
+        card, answer, alert = self.messages.values()
+        self.assertEqual(card["text"], FINISHED)
+        self.assertNotEqual(card["message_id"], answer["message_id"])
+        self.assertEqual([item["chat"]["id"] for item in (card, answer, alert)], [7, 7, 7])
+        self.assertIn("rich_message", answer)
+        self.assertIn("доставка", alert["text"])
+        self.assertNotIn("Хлеб", alert["text"])
+        self.assertEqual(self.critic.plan.call_count, 1)
+        self.assertEqual(len(self.sheets.inbox), 1)
+        self.assertEqual([row[4] for row in self.sheets.events if row[3] == "Оплата"], [-420])
 
     def test_receipt_photo_uses_one_card_and_original_in_both_reviews(self):
         image = b"\xff\xd8\xffsynthetic receipt"

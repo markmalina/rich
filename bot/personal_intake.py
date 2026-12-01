@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: 2026 System Rich contributors
 # SPDX-License-Identifier: AGPL-3.0-only
 
+from collections import OrderedDict
 from contextlib import closing
 import datetime as dt
 import json
@@ -10,6 +11,9 @@ from threading import Condition, Event, Thread
 
 from .ledger import MOSCOW
 from .providers import ProviderError, TelegramAccessRevoked, TelegramFloodWait, TelegramPollConflict
+
+
+QUEUE_EDIT_INTERVAL = 1.0
 
 
 class PersonalIntake:
@@ -24,17 +28,24 @@ class PersonalIntake:
         self.stopping = Event()
         self.ready_through = -1
         self.failure = None
+        self.waiting = OrderedDict()
+        self.editing = None
+        self.editor = Thread(target=self._refresh_waiting, name="personal-queue-progress", daemon=True)
         self.thread = Thread(target=self._run, name="personal-telegram-intake", daemon=True)
 
     def __enter__(self):
         with self.bot.db:
             self.bot.db.execute("CREATE TABLE IF NOT EXISTS personal_intake (id INTEGER PRIMARY KEY, payload TEXT NOT NULL)")
+        self.editor.start()
         self.thread.start()
         return self
 
     def __exit__(self, *exc):
-        self.stopping.set()
+        with self.condition:
+            self.stopping.set()
+            self.condition.notify_all()
         self.thread.join()
+        self.editor.join()
         # A concurrent worker error must not hide a Telegram incident on shutdown.
         if isinstance(self.failure, (TelegramAccessRevoked, TelegramPollConflict)):
             raise self.failure
@@ -57,10 +68,58 @@ class PersonalIntake:
         self._sync_worker_offset(db)
 
     def _release(self, update):
-        self.bot.begin_progress(update)
+        update_id = update["update_id"]
+        chat = self.bot.begin_progress(update)
+        waiting_card = None
+        if chat is not None:
+            message = update["message"]
+            waiting_card = self.bot.live_progress.waiting_card(
+                update_id, chat, message.get("message_thread_id"), source_id=message.get("message_id"))
         with self.condition:
-            self.ready_through = update["update_id"]
-            self.condition.notify()
+            if waiting_card is not None:
+                self.waiting[update_id] = waiting_card
+            self.ready_through = update_id
+            self.condition.notify_all()
+
+    def _refresh_waiting(self):
+        try:
+            from requests import Session
+
+            with Session() as session:
+                session.max_redirects = 0
+                while True:
+                    # One queue edit per tick across this personal chat, including long queues.
+                    with self.condition:
+                        self.condition.wait_for(lambda: self.waiting or self.stopping.is_set())
+                        if self.condition.wait_for(self.stopping.is_set, timeout=QUEUE_EDIT_INTERVAL):
+                            return
+                        if not self.waiting:
+                            continue
+                        update_id, card = next(iter(self.waiting.items()))
+                        self.waiting.move_to_end(update_id)
+                        self.editing = update_id
+                    try:
+                        card.refresh_waiting(session)
+                    except (TelegramAccessRevoked, TelegramPollConflict) as error:
+                        self._fail(error)
+                        return
+                    except Exception as error:
+                        logging.warning("Telegram queue progress unavailable: %s", type(error).__name__)
+                        with self.condition:
+                            self.waiting.pop(update_id, None)
+                    finally:
+                        with self.condition:
+                            self.editing = None
+                            self.condition.notify_all()
+        except Exception as error:
+            logging.warning("Telegram queue editor unavailable: %s", type(error).__name__)
+
+    def _fail(self, error):
+        with self.condition:
+            if self.failure is None or isinstance(error, (TelegramAccessRevoked, TelegramPollConflict)):
+                self.failure = error
+            self.stopping.set()
+            self.condition.notify_all()
 
     def _restore(self, db):
         for update_id, payload in db.execute("SELECT id, payload FROM personal_intake ORDER BY id").fetchall():
@@ -126,9 +185,7 @@ class PersonalIntake:
                     if updates and not self.stopping.is_set():
                         cursor = self._store(db, updates)
         except BaseException as error:
-            with self.condition:
-                self.failure = error
-                self.condition.notify()
+            self._fail(error)
 
     def take(self, db):
         with self.condition:
@@ -140,4 +197,13 @@ class PersonalIntake:
             if self.failure is not None:
                 raise self.failure
             row = pending()
-            return [json.loads(row[0])] if row else []
+            if row is None:
+                return []
+            update = json.loads(row[0])
+            update_id = update["update_id"]
+            self.waiting.pop(update_id, None)
+            # Finish an edit already on the wire before the active card can edit or finish.
+            self.condition.wait_for(lambda: self.editing != update_id)
+            if self.failure is not None:
+                raise self.failure
+            return [update]
