@@ -10,6 +10,9 @@ from zoneinfo import ZoneInfo
 TELEGRAM_SOURCE = re.compile(r"tg-([0-9]+)-([0-9]+)")
 TELEGRAM_EVENT = re.compile(r"tg-([0-9]+)-[0-9]+-e[0-9]+")
 
+GROUP_SOURCE = re.compile(r"(tgg-[0-9]+-[0-9]+)(?:-r([1-9][0-9]*))?")
+GROUP_EVENT = re.compile(r"(tgg-[0-9]+-[0-9]+)-e[0-9]+")
+
 MOSCOW = ZoneInfo("Europe/Moscow")
 SHEETS_EPOCH = dt.date(1899, 12, 30)
 INBOX_HEADERS = [
@@ -114,11 +117,16 @@ def current_events(rows):
         source = TELEGRAM_SOURCE.fullmatch(str(value_at(row, 8)))
         event = TELEGRAM_EVENT.fullmatch(str(key))
         revision = int(source[2]) if source and event and source[1] == event[1] else None
+        if key and str(key).startswith("tgg-"):
+            group_source = GROUP_SOURCE.fullmatch(str(value_at(row, 8)))
+            group_event = GROUP_EVENT.fullmatch(str(key))
+            if group_source and group_event and group_source[1] == group_event[1]:
+                revision = int(group_source[2] or 0)
         if revision is not None:
             latest[key] = max(latest.get(key, 0), revision)
         revisions.append((key, revision))
     return [row for row, (key, revision) in zip(rows, revisions)
-            if revision is None or latest[key] == revision]
+            if revision is None or (latest[key] == revision and (not key.startswith("tgg-") or value_at(row, 3)))]
 
 
 def revised_quantity(rows, target, origin, amount, unit, selected):

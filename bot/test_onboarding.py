@@ -48,6 +48,77 @@ class ProvisionerTest(unittest.TestCase):
         self.assertEqual(len(creates), 1)
         self.assertEqual(creates[0].kwargs["json"], writer)
 
+    def test_managed_face_is_shared_read_only_to_the_verified_participant(self):
+        pilot = PilotProvisioner(Mock(), "registry")
+        state = {"ready": True, "key": "b", "base": "base-b", "face": "face-b"}
+        owner = {"type": "user", "role": "owner"}
+        reader = {"type": "user", "role": "reader", "emailAddress": "b@example.test"}
+        face = {"id": "face-b", "mimeType": SHEET_MIME, "ownedByMe": True, "trashed": False,
+                "capabilities": {"canEdit": True}, "appProperties": {"rxPilot": "b-face"}}
+        with patch.object(pilot, "google", side_effect=[
+            face, {"permissions": [owner]}, {"id": "permission"}, {"permissions": [owner, reader]},
+            face, {"permissions": [owner, reader]}, face, {"permissions": [owner, reader]},
+            dict(face, appProperties={"rxPilot": "other-face"}),
+        ]) as google:
+            link = ["https://docs.google.com/spreadsheets/d/face-b/edit"]
+            self.assertEqual(pilot.personal_faces(state, "b@example.test"), link)
+            self.assertEqual(pilot.personal_faces(state, "b@example.test"), link)
+            with self.assertRaisesRegex(ProviderError, "sharing configuration"):
+                pilot.personal_faces(state, "a@example.test")
+            with self.assertRaisesRegex(ProviderError, "ownership"):
+                pilot.personal_faces(state, "b@example.test")
+        writes = [call for call in google.call_args_list if call.args[0] != "GET"]
+        self.assertEqual(len(writes), 1)
+        self.assertEqual(writes[0].args[1], DRIVE_URL + "/face-b/permissions")
+        self.assertEqual(writes[0].kwargs["json"], reader)
+
+    def test_external_faces_use_owner_routes_and_require_direct_access_for_registered_other_owner(self):
+        pilot = PilotProvisioner(Mock(), "registry")
+        pilot.registry = Mock()
+        base = Mock(spreadsheet_id="b-base")
+        state = {"ready": True, "base": "b-base", "external": True}
+        email = "b@example.test"
+        base.read.return_value = [
+            ["Face", "Таблица назначения"],
+            ["Owned", "https://docs.google.com/spreadsheets/d/owned/edit?gid=1#gid=1"],
+            ["Shared", "https://docs.google.com/spreadsheets/d/shared/edit#gid=2"],
+            ["Not a Face", "https://docs.google.com/spreadsheets/d/b-base/edit#gid=1"],
+            ["Fake", "https://other.example/spreadsheets/d/foreign/edit#gid=1"],
+        ]
+        metadata = lambda address: {"owners": [{"emailAddress": address}]}
+        resources = {
+            "owned": {"spreadsheetId": "owned", "properties": {"title": "Owned"},
+                      "sheets": [{"properties": {"title": "События", "sheetId": 1}}]},
+            "shared": {"spreadsheetId": "shared", "properties": {"title": "Shared"},
+                       "sheets": [{"properties": {"title": "События", "sheetId": 2}}]},
+        }
+        permissions = [{"role": "reader", "type": "user", "emailAddress": email}]
+
+        def google(method, url, **kwargs):
+            self.assertEqual(method, "GET")
+            if url.endswith("/permissions"):
+                return {"permissions": permissions}
+            return resources[url.rsplit("/", 1)[-1]]
+
+        def drive(file_id, *, require_edit):
+            self.assertFalse(require_edit)
+            return DRIVE_URL + "/" + file_id, metadata(email if file_id == "owned" else "third@example.test")
+
+        expected = ["https://docs.google.com/spreadsheets/d/owned/edit#gid=1",
+                    "https://docs.google.com/spreadsheets/d/shared/edit#gid=2"]
+        with patch.object(pilot, "external_base", return_value=base) as owner, \
+                patch.object(pilot, "base_metadata", side_effect=drive), patch.object(pilot, "google", side_effect=google):
+            pilot.registry.read.return_value = [REGISTRY_HEADERS, ["b-base", "shared", 2]]
+            self.assertEqual(pilot.personal_faces(state, email), expected)
+            owner.assert_called_once_with("b-base", email)
+            permissions[0]["emailAddress"] = "stranger@example.test"
+            self.assertEqual(pilot.personal_faces(state, email), expected[:1])
+            permissions[0]["emailAddress"] = email
+            pilot.registry.read.return_value = [REGISTRY_HEADERS, ["a-base", "shared", 2]]
+            self.assertEqual(pilot.personal_faces(state, email), expected[:1])
+            resources["owned"]["sheets"].append({"properties": {"title": "Входящие", "sheetId": 3}})
+            self.assertEqual(pilot.personal_faces(state, email), [])
+
     def test_two_registrations_use_distinct_pairs_and_reopen_saved_base(self):
         pilot = PilotProvisioner(Mock(), "registry")
         pilot.registry = Mock()
@@ -129,6 +200,49 @@ class ProvisionerTest(unittest.TestCase):
 
 
 class ParticipantDispatchTest(unittest.TestCase):
+    def test_private_commands_route_owner_and_second_participant_and_fail_closed_without_google_identity(self):
+        with tempfile.TemporaryDirectory() as directory:
+            telegram, pilot = Mock(), Mock()
+            root = Bot(telegram, Mock(spreadsheet_id="a-base"), Mock(), Path(directory), 7, pilot)
+            self.addCleanup(root.db.close)
+            root.free_start = True
+            root.agent_name = "Катрин"
+            root.pilot_users = {8, 9}
+            root.google_accounts = {7: "a@example.test", 8: "b@example.test"}
+            root.rules = Mock()
+            external = Mock(spreadsheet_id="b-base")
+            pilot.external_base.return_value = external
+            pilot.personal_faces.side_effect = lambda state, email: [
+                "https://docs.google.com/spreadsheets/d/" + state["base"] + "-face/edit"
+            ]
+
+            def dispatch(user, text, chat=None):
+                message = {"chat": {"id": user if chat is None else chat, "type": "private"},
+                           "from": {"id": user}, "message_id": 1, "text": text}
+                root.dispatch(1, message, dt.datetime.now(MOSCOW))
+
+            dispatch(8, "/start bind")
+            pilot.provision.assert_not_called()
+            self.assertIn("/bind_base", telegram.message.call_args.args[1])
+            with patch("bot.main.verify_ledger_schema") as schema:
+                dispatch(8, "/bind_base b-base")
+                schema.assert_called_once_with(external)
+            root.rules.read.assert_called_once_with(external)
+            dispatch(7, "/face")
+            dispatch(8, "/face")
+            dispatch(9, "/face")
+            dispatch(8, "/face", chat=-123)
+            self.assertEqual([call.args for call in pilot.personal_faces.call_args_list], [
+                ({"ready": True, "external": True, "base": "a-base"}, "a@example.test"),
+                ({"ready": True, "external": True, "base": "b-base"}, "b@example.test"),
+            ])
+            replies = [call.args for call in telegram.message.call_args_list[-3:]]
+            self.assertIn("a-base-face", replies[0][1])
+            self.assertIn("b-base-face", replies[1][1])
+            self.assertEqual(replies[2][0], 9)
+            self.assertNotIn("https://", replies[2][1])
+            pilot.provision.assert_not_called()
+
     def test_first_messages_and_retries_stay_in_each_users_database(self):
         telegram = Mock()
         legacy_sheet = Mock()

@@ -32,6 +32,7 @@ from .pilot_check import (
     verify_telegram,
 )
 from .providers import Model, ProviderError, RecipientUnavailable, ScriptSheets, Sheets, Telegram
+from .practices import PracticeBook, practice_private_group_message
 from .quiet_groups import QuietGroups, configured_tracking_groups
 from .rich_rules import LOCAL_RULES, RichRules
 from .rx_acceptance import Acceptance, serve_operator
@@ -126,13 +127,17 @@ def attachment(message):
 
 
 class Bot:
-    def __init__(self, telegram, sheets, model, directory, owner, provisioner=None, event_writes=None, inbox_writes=None):
+    def __init__(self, telegram, sheets, model, directory, owner, provisioner=None, event_writes=None,
+                 inbox_writes=None, *, source_bot_id=None, original_archive=None):
         self.telegram = telegram
         self.sheets = sheets
         self.model = model
         self.directory = directory
         self.owner = owner
+        self.source_bot_id = source_bot_id
+        self.original_archive = original_archive
         self.provisioner = provisioner
+        self.agent_name = "eRex"
         self.groups = None
         self.quiet_groups = None
         self.coaching = None
@@ -163,6 +168,37 @@ class Bot:
         self.event_writes = event_writes if event_writes is not None else EventWrites(self.db)
         self.inbox_writes = inbox_writes if inbox_writes is not None else InboxWrites(self.db)
 
+    def bind_telegram_sources(self, bot_id, mode=None):
+        """Pin polling state to one bot. Existing workers keep their historical ID format."""
+        if type(bot_id) is not int or not 0 < bot_id < 10**18 or mode not in {None, "bot", "legacy"}:
+            raise ProviderError("Telegram", "invalid source namespace")
+        saved = self.get("telegram_source_identity")
+        if saved is not None:
+            if saved["bot"] != bot_id or (mode is not None and mode != saved["mode"]):
+                raise ProviderError("Telegram", "volume belongs to a different bot or source namespace")
+            mode = saved["mode"]
+        else:
+            # An old poller can have an interrupted first update without an offset yet.
+            old_poll = self.get("offset") is not None or self.db.execute("SELECT 1 FROM receipts LIMIT 1").fetchone()
+            if old_poll and mode == "bot":
+                raise ProviderError("Telegram", "use a fresh volume for a new source namespace")
+            mode = mode or ("legacy" if old_poll else "bot")
+            self.put("telegram_source_identity", {"bot": bot_id, "mode": mode})
+        self.source_bot_id = bot_id if mode == "bot" else None
+
+    def source_scope(self, chat):
+        # The leading zero cannot occur in a decimal Telegram ID. A fixed-width
+        # chat suffix keeps pairs unique and compatible with existing Sheets formulas.
+        if type(chat) is not int or not 0 < abs(chat) < 10**18:
+            raise ValueError("invalid Telegram chat ID")
+        return str(abs(chat)) if self.source_bot_id is None else f"0{self.source_bot_id}{abs(chat):018d}"
+
+    def source_id(self, chat, message_id):
+        if type(message_id) is not int or message_id <= 0:
+            raise ValueError("invalid Telegram message ID")
+        kind = "tg" if chat > 0 else "tgg"
+        return f"{kind}-{self.source_scope(chat)}-{message_id}"
+
     def get(self, key, default=None):
         row = self.db.execute("SELECT value FROM state WHERE key = ?", (key,)).fetchone()
         return json.loads(row[0]) if row else default
@@ -180,6 +216,8 @@ class Bot:
     def run(self):
         first_poll = True
         update_types = ["message"] + (UPDATE_TYPES if self.groups is not None else [])
+        if self.quiet_groups is not None:
+            update_types.append("edited_message")
         if self.demo_checkout is not None or self.rx_acceptance is not None:
             update_types.append("callback_query")
         while True:
@@ -238,6 +276,10 @@ class Bot:
         update_id = update["update_id"]
         (saved_at,) = self.db.execute("SELECT received FROM receipts WHERE id = ?", (update_id,)).fetchone()
         received = dt.datetime.fromisoformat(saved_at)
+        if "edited_message" in update:
+            if self.quiet_groups is not None:
+                self.quiet_groups.receive(update_id, update["edited_message"], received, edited=True)
+            return
         message = update.get("message", {})
         if self.is_owner_voice_probe(message):
             self.process_private(update_id, message, received)
@@ -248,10 +290,13 @@ class Bot:
             if self.demo_checkout.callback(update["callback_query"], received):
                 return
         if message.get("chat", {}).get("type") == "private":
+            if practice_private_group_message(self.quiet_groups, update_id, message, received):
+                return
             user = message.get("from", {}).get("id")
             if (self.quiet_groups is not None and type(user) is int and user > 0
                     and message["chat"].get("id") == user
-                    and self.quiet_groups.private_command(update_id, user, message.get("text") or "")):
+                    and (self.quiet_groups.private_command(update_id, user, message.get("text") or "")
+                         or self.quiet_groups.answer(update_id, user, message))):
                 return
             if self.groups is None or not self.groups.private_history(message):
                 self.process_private(update_id, message, received)
@@ -367,7 +412,7 @@ class Bot:
             self.telegram.message(self.owner, "Контрольный маршрут недоступен для этого вложения.")
             return
         sheet, digest = self.owner_voice_probe
-        origin = f"tg-{self.owner}-{message['message_id']}"
+        origin = self.source_id(self.owner, message["message_id"])
         route = self.db.execute("SELECT origin, spreadsheet FROM owner_voice_probes WHERE digest=?", (digest,)).fetchone()
         if route is not None and route != (origin, sheet.spreadsheet_id):
             self.telegram.message(self.owner, "Этот контрольный файл уже получен. Используй подтверждение первого сообщения.")
@@ -386,8 +431,10 @@ class Bot:
             self.db.execute("INSERT OR IGNORE INTO owner_voice_probes VALUES (?,?,?)",
                             (digest, origin, sheet.spreadsheet_id))
         participant = Bot(self.telegram, sheet, self.model, directory, self.owner,
-                          event_writes=self.event_writes, inbox_writes=self.inbox_writes)
+                          event_writes=self.event_writes, inbox_writes=self.inbox_writes,
+                          source_bot_id=self.source_bot_id, original_archive=self.original_archive)
         participant.rules = self.bound_rules
+        participant.agent_name = self.agent_name
         participant.ai_quota = self.ai_quota
         try:
             participant.handle(update_id, {key: value for key, value in message.items() if key != "caption"}, received)
@@ -418,7 +465,9 @@ class Bot:
         directory = self.participant_directory(user)
         directory.mkdir(parents=True, exist_ok=True)
         participant = Bot(self.telegram, sheet, self.model, directory, user,
-                          event_writes=self.event_writes, inbox_writes=self.inbox_writes)
+                          event_writes=self.event_writes, inbox_writes=self.inbox_writes,
+                          source_bot_id=self.source_bot_id, original_archive=self.original_archive)
+        participant.agent_name = self.agent_name
         participant.ai_quota = self.ai_quota
         participant.rules = self.bound_rules
         try:
@@ -433,6 +482,11 @@ class Bot:
         if self.is_owner_voice_probe(message):
             self.handle_owner_voice_probe(update_id, message, received)
             return
+        if self.free_start and self.provisioner is not None and (user == self.owner or self.bound_profile(user)):
+            sheet = self.sheets if user == self.owner else self.bound_sheets.get(user)
+            files = {"base": sheet.spreadsheet_id, "ready": True, "external": True} if sheet is not None else None
+            if self.base_command(user, message.get("text") or "", files):
+                return
         if self.bound_profile(user):
             self.handle_bound(update_id, message, received, user)
             return
@@ -452,22 +506,28 @@ class Bot:
             directory = self.participant_directory(user)
             directory.mkdir(parents=True, exist_ok=True)
             bot = Bot(self.telegram, None, self.model, directory, user,
-                      event_writes=self.event_writes, inbox_writes=self.inbox_writes)
+                      event_writes=self.event_writes, inbox_writes=self.inbox_writes,
+                      source_bot_id=self.source_bot_id, original_archive=self.original_archive)
             bot.ai_quota = self.ai_quota
+            bot.agent_name = self.agent_name
             bot.rules = self.rules
             try:
                 files = bot.get("files")
                 existing = bool(files and files.get("ready"))
-                start = (message.get("text") or "").partition(" ")[0] == "/start"
-                if self.free_start and self.base_command(bot, message.get("text") or "", files):
+                text = (message.get("text") or "").strip()
+                start = text.partition(" ")[0] == "/start"
+                if self.free_start and self.base_command(user, text, files, participant=bot):
                     return
                 if self.free_start and not existing:
+                    if text == "/start bind" and not files:
+                        self.telegram.message(user, "Для привязки своего дневника пришли /bind_base и ID БАЗЫ. "
+                                              "Нужен подтверждённый Google-аккаунт владельца.")
+                        return
                     if start and not bot.get("free_start"):
                         bot.put("free_start", True)
                     elif not bot.get("free_start"):
-                        bot.telegram.message(user, "Чтобы подключить частный дневник Rich, нажми /start. "
-                                             "RX бесплатно сохраняет твои отметки в отдельной «БАЗЕ» "
-                                             "и расшифровывает голосовые для учёта.")
+                        bot.telegram.message(user, f"Привет, я {self.agent_name}. Для нового частного дневника нажми "
+                                             "/start. Если у тебя уже есть совместимая БАЗА, пришли /bind_base и её ID.")
                         return
                 try:
                     if existing and files.get("external"):
@@ -489,15 +549,16 @@ class Bot:
                     bot.telegram.message(user, "Подготовка «БАЗЫ» пока не завершилась. Пришли сообщение ещё раз позже.")
                     return
                 if self.free_start and start:
-                    ready = "Твоя «БАЗА» подключена." if existing else "Я создал для тебя частную «БАЗУ»."
-                    link = " Доступ своего ИИ — /base." if user in self.google_accounts else ""
-                    bot.telegram.message(user, ready + " Что будем отмечать?" + link)
+                    ready = "Твоя «БАЗА» подключена." if existing else "Твоя частная «БАЗА» готова."
+                    link = " Доступ к дневнику — /base, к своему Face — /face."
+                    practice = ' Например, напиши «Хочу отмечать прогулки каждый день».' if self.agent_name == "Катрин" else ""
+                    bot.telegram.message(user, f"Привет, я {self.agent_name}. {ready} Что будем отмечать?" + practice + link)
                     return
                 bot.handle(update_id, message, received)
             finally:
                 bot.db.close()
         elif message.get("text") == "/status":
-            self.telegram.message(user, "Этот дневник eRex привязан к другому Telegram-профилю.")
+            self.telegram.message(user, f"Этот дневник {self.agent_name} привязан к другому Telegram-профилю.")
         elif any(message.get(kind) for kind in ("voice", "audio", "document", "photo")):
             reply = "У этого профиля пока нет подключённой личной «БАЗЫ». Вложение осталось в чате Telegram."
             if self.demo_checkout is not None:
@@ -510,20 +571,21 @@ class Bot:
             raise ProviderError("RX pilot", "Google identity no longer verified")
         return self.provisioner.external_base(files["base"], email)
 
-    def base_command(self, participant, text, files):
+    def base_command(self, user, text, files, *, participant=None):
         command, _, argument = text.strip().partition(" ")
-        if command not in {"/base", "/bind_base"}:
+        if command not in {"/base", "/bind_base", "/face"}:
             return False
-        user = participant.owner
         email = self.google_accounts.get(user)
         ready = files and files.get("ready")
+        links = []
         if email is None:
-            response = "Для подключения своего ИИ нужен подтверждённый Google-аккаунт."
-        elif command == "/bind_base" and files:
+            response = ("Для доступа к файлам нужен подтверждённый Google-аккаунт. "
+                        "Попроси ведущего пилота связать твой профиль Telegram с твоим Google-аккаунтом.")
+        elif command == "/bind_base" and (files or participant is None):
             response = "В этом профиле уже начато подключение «БАЗЫ». Текущий файл доступен через /base."
         elif command == "/bind_base" and not FILE_ID.fullmatch(argument):
             response = "Укажи ID своей совместимой таблицы после /bind_base."
-        elif command == "/base" and not ready:
+        elif command in {"/base", "/face"} and not ready:
             response = "Сначала подключи личную «БАЗУ» через /start или /bind_base."
         else:
             try:
@@ -534,6 +596,8 @@ class Bot:
                         self.rules.read(sheet)
                     files = {"ready": True, "base": sheet.spreadsheet_id, "external": True}
                     participant.put("files", files)
+                elif command == "/face":
+                    links = self.provisioner.personal_faces(files, email)
                 elif files.get("external"):
                     self.external_sheet(user, files)
                 else:
@@ -541,10 +605,20 @@ class Bot:
             except ProviderError as error:
                 if retryable(error):
                     raise InboxPending() from None
-                response = "Не удалось подтвердить право Google или совместимость выбранной «БАЗЫ»."
+                response = "Доступ к файлу через Google не подтверждён. Проверь выбранный аккаунт и настройки доступа."
             else:
-                response = f"Твоя «БАЗА» для RX и своего ИИ: https://docs.google.com/spreadsheets/d/{files['base']}/edit"
-        self.telegram.message(user, response)
+                if command == "/face":
+                    response = ("Доступный Face пока не найден. Проверь назначение на вкладке Faces. Для файла "
+                                "другого владельца нужны подтверждённая пара и адресный доступ в Google.")
+                else:
+                    response = f"Твоя «БАЗА» для своего ИИ — https://docs.google.com/spreadsheets/d/{files['base']}/edit"
+                    if command == "/bind_base":
+                        response += "\nЧто будем отмечать? Свой Face можно открыть через /face."
+        if links:
+            for link in links:
+                self.telegram.message(user, "Твой Face — " + link)
+        else:
+            self.telegram.message(user, response)
         return True
 
     def capture(self, origin, received, source, text, file_ref):
@@ -576,15 +650,20 @@ class Bot:
 
     def originals(self, message, text):
         chat = message["chat"]["id"]
+        # Imported RX archives are grouped by their verified owner, including group voice.
+        archive = self.original_archive / str(chat) if self.original_archive is not None else None
+        directories = [self.directory] if archive is None else [self.directory, archive]
+        scopes = {self.source_scope(chat), str(chat)}
         if text == "/originals":
-            names = [file.name for file in self.directory.glob(f"tg-{chat}-*")
-                     if ORIGINAL_REF.fullmatch(file.name) and file.is_file()]
-            names.sort(key=lambda name: int(name.split("-")[2].partition(".")[0]), reverse=True)
-            group_names = sorted((file for file in self.directory.glob("tgg-*.ogg")
-                                  if GROUP_ORIGINAL_REF.fullmatch(file.name) and file.is_file()),
-                                 key=lambda file: file.stat().st_mtime, reverse=True)
-            names = [file.name for file in group_names[:5]] + names
-            reply = "Обращение за файлом: /original имя_файла\n"+"\n".join(names[:10]) if names else "Сохранённых оригиналов пока нет."
+            files = {}
+            for directory in directories:
+                for file in directory.glob("tg*-*"):
+                    ref = ORIGINAL_REF.fullmatch(file.name)
+                    if ((ref and ref[1] in scopes) or GROUP_ORIGINAL_REF.fullmatch(file.name)) and file.is_file():
+                        files.setdefault(file.name, file.stat().st_mtime_ns)
+            names = sorted(files, key=files.get, reverse=True)[:10]
+            reply = ("Обращение за файлом: /original имя_файла\n" + "\n".join(names)
+                     if names else "Сохранённых оригиналов пока нет.")
             self.telegram.message(chat, reply)
             return
         ref = text.removeprefix("/original").strip()
@@ -598,8 +677,10 @@ class Bot:
                 self.telegram.message(chat, "Ответь /original на своё вложение или выбери имя в /originals.")
                 return
         valid = ORIGINAL_REF.fullmatch(ref)
-        if (valid and valid[1] == str(chat)) or GROUP_ORIGINAL_REF.fullmatch(ref):
+        if (valid and valid[1] in scopes) or GROUP_ORIGINAL_REF.fullmatch(ref):
             file = self.directory / ref
+            if not file.is_file() and archive is not None:
+                file = archive / ref
             if not file.is_file() and chat == self.owner and ref.endswith(".ogg"):
                 known_probe = self.db.execute("SELECT 1 FROM owner_voice_probes WHERE origin=?",
                                               (file.stem,)).fetchone()
@@ -611,11 +692,10 @@ class Bot:
                 return
         self.telegram.message(chat, "Оригинал с таким именем не найден.")
 
-    @staticmethod
-    def own_reply(chat, reply):
+    def own_reply(self, chat, reply):
         message_id = reply.get("message_id")
         if reply.get("from", {}).get("id") == chat and type(message_id) is int and message_id > 0:
-            return f"tg-{chat}-{message_id}"
+            return self.source_id(chat, message_id)
         return None
 
     def manual_record(self, update_id, message, origin, received, text):
@@ -672,13 +752,16 @@ class Bot:
             return
         if self.sheets is None:
             if text == "/start":
-                self.telegram.message(chat, "Привет, я eRex. Telegram подключён. Запись в «БАЗУ» пока недоступна.")
+                self.telegram.message(chat, f"Привет, я {self.agent_name}. Telegram подключён. Запись в «БАЗУ» пока недоступна.")
             else:
                 self.telegram.message(chat, LEDGER_UNAVAILABLE)
             return
         if text == "/start":
-            self.telegram.message(chat, "Присылай текст, голосовое или фото чека. Можешь спросить «Что я сегодня ел?». "
-                                  "Подключение к «БАЗЕ» можно проверить через /status.")
+            help_text = "Присылай текст, голосовое или фото чека. Можешь спросить «Что я сегодня ел?». "
+            if self.agent_name == "Катрин":
+                help_text = ("Привет, я Катрин. " + help_text + "Для выбора практики напиши "
+                             "«Хочу отмечать прогулки каждый день». Доступ к дневнику — /base, к своему Face — /face. ")
+            self.telegram.message(chat, help_text + "Подключение к «БАЗЕ» можно проверить через /status.")
             return
         if text in {"/original", "/originals"} or text.startswith("/original "):
             self.originals(message, text)
@@ -687,7 +770,7 @@ class Bot:
             self.telegram.message(chat, MANUAL_HELP)
             return
 
-        origin = f"tg-{chat}-{message['message_id']}"
+        origin = self.source_id(chat, message["message_id"])
         media, mime, suffix = attachment(message)
         source = "Telegram · голосовое" if mime == "audio/ogg" else "Telegram · фото" if mime else "Telegram · текст"
         file_ref = f"{origin}{suffix}" if media else ""
@@ -756,6 +839,14 @@ class Bot:
             except ProviderError as error:
                 logging.warning("Правила записи RX: %s", error)
                 raise InboxPending() from None
+        if getattr(self, "agent_name", "eRex") == "Катрин" and not message.get("forward_origin"):
+            practice = PracticeBook(self.inbox_writes.db, self.inbox_writes)
+            answer = practice.handle(self.sheets, chat=chat, message_id=message["message_id"],
+                                     source=origin, actor=chat, text=text or extracted, received=received,
+                                     reply_to=(message.get("reply_to_message") or {}).get("message_id"))
+            if answer is not None:
+                self.reply(update_id, chat, answer, previous)
+                return
         if problem := self.allow_model():
             self.reply(update_id, chat, problem, previous)
             return
@@ -833,7 +924,7 @@ class Bot:
                 raise Clarification("Ответь на своё исходное сообщение. Например, «исправь на 60 г» или /amount 60.")
             selected, amount, unit = parsed.groups()
             value = float(amount.replace(",", ".")) if "," in amount or "." in amount else int(amount)
-            row = revised_quantity(self.sheets.read(f"'{EVENTS}'!A2:O"), f"tg-{chat}-{target_id}", origin,
+            row = revised_quantity(self.sheets.read(f"'{EVENTS}'!A2:O"), self.source_id(chat, target_id), origin,
                                    value, unit, selected)
             if self.event_writes.pending_event(chat, self.sheets.spreadsheet_id, row[11]):
                 raise Clarification("Предыдущая версия ещё сверяется. Дождись подтверждения и отправь правку снова.")
@@ -947,7 +1038,8 @@ def main():
                           os.environ.get("TRACKER_TRANSCRIBE_LANGUAGE"))
         if pilot:
             provisioner = PilotProvisioner(oauth_session(*(os.environ[name] for name in OAUTH_KEYS)),
-                                           os.environ["TRACKER_PILOT_REGISTRY_ID"])
+                                           os.environ["TRACKER_PILOT_REGISTRY_ID"],
+                                           label="Катрин" if account["username"].casefold() == "katrinmalinabot" else "RX")
             provisioner.verify_registry(os.environ[GOOGLE_EMAIL])
         if owner and not telegram_only:
             spreadsheet = os.environ["TRACKER_SPREADSHEET_ID"]
@@ -962,6 +1054,11 @@ def main():
         logging.info("Telegram @%s: %s", account["username"],
                      "режим без БАЗЫ" if telegram_only else "готов принимать личные сообщения")
         bot = Bot(telegram, sheets, model, data, int(owner) if owner else None, provisioner)
+        bot.bind_telegram_sources(account["id"], os.environ.get("TRACKER_SOURCE_NAMESPACE"))
+        if archive := os.environ.get("TRACKER_LEGACY_ORIGINALS_DIR"):
+            bot.original_archive = Path(archive)
+        if account["username"].casefold() == "katrinmalinabot":
+            bot.agent_name = "Катрин"
         if "TRACKER_RICH_RULES_REF" in os.environ:
             bot.rules = RichRules(session, os.environ["TRACKER_RICH_RULES_REF"])
         if raw_bindings := os.environ.get("TRACKER_BOUND_BASES"):
