@@ -35,10 +35,11 @@ class KatrinServiceTests(unittest.TestCase):
 
     def test_identity_runs_one_get_me_and_stays_idle_across_restarts(self):
         with TemporaryDirectory() as directory:
-            env = {**PILOT, KATRIN_TOKEN: "synthetic-token", "TRACKER_DATA_DIR": directory}
+            env = {**PILOT, BOT_USERNAME: "KatrinMalinBot", KATRIN_TOKEN: "synthetic-token", "TRACKER_DATA_DIR": directory}
             telegram = self.enterContext(patch.object(katrin_service, "Telegram")).return_value
-            telegram.api.return_value = {"id": 391, "is_bot": True, "username": "KatrinMalinaBot"}
-            with patch.dict(os.environ, env, clear=True), patch("builtins.print") as output:
+            telegram.api.return_value = {"id": 391, "is_bot": True, "username": "KatrinMalinBot"}
+            with patch.dict(os.environ, env, clear=True), patch("builtins.print") as output, \
+                    patch.object(katrin_service, "START_MODE", "identity"):
                 katrin_service.main()
                 output.assert_called_once_with("Katrin identity: verified; polling disabled", flush=True)
                 output.reset_mock()

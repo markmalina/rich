@@ -13,8 +13,8 @@ from .providers import ProviderError, Telegram
 
 
 # Change the operating mode through a reviewed Rich release.
-START_MODE = "paused"
-IDENTITY_CLAIM = ".katrin-identity-20261201-first-check"
+START_MODE = "identity"
+IDENTITY_CLAIM = ".katrin-identity-20261201-confirmed-username"
 
 
 
