@@ -61,6 +61,25 @@ class KatrinServiceTests(unittest.TestCase):
             telegram.return_value.api.assert_called_once_with("getMe", {})
             self.assertEqual(telegram.call_args.args[1], "synthetic-token")
 
+    def test_binding_verifies_one_allowlisted_profile_on_the_test_file(self):
+        env = {"KATRIN_PRECHECK_WORKBOOK_ID": "production",
+               "KATRIN_PRECHECK_BOUND_BASES": '{"41": "test-sheet", "42": "other-sheet"}',
+               "TRACKER_PILOT_USERS": "[41]"}
+        bridge = self.enterContext(patch.object(katrin_service.katrin_preflight, "inspect_bridge",
+                                               return_value={"status": "ok"}))
+        self.assertEqual(katrin_service.check_test_binding(env), "verified")
+        self.assertEqual(bridge.call_args.args[2], "test-sheet")
+
+    def test_binding_rejects_production_and_missing_allowlist_before_google(self):
+        bridge = self.enterContext(patch.object(katrin_service.katrin_preflight, "inspect_bridge"))
+        env = {"KATRIN_PRECHECK_WORKBOOK_ID": "production",
+               "KATRIN_PRECHECK_BOUND_BASES": '{"41": "production"}', "TRACKER_PILOT_USERS": "[41]"}
+        self.assertEqual(katrin_service.check_test_binding(env), "invalid_test_binding")
+        env["KATRIN_PRECHECK_BOUND_BASES"] = '{"41": "test-sheet"}'
+        env["TRACKER_PILOT_USERS"] = "[]"
+        self.assertEqual(katrin_service.check_test_binding(env), "test_binding_missing")
+        bridge.assert_not_called()
+
     def test_inspection_stays_idle_after_the_check(self):
         self.inspect.return_value = 1
         with patch.dict(os.environ, PILOT, clear=True), patch("builtins.print"), \
