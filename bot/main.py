@@ -25,7 +25,7 @@ from .event_write import EVENTS, INBOX, EventWrite, EventWrites, inbox_index, ro
 from .group_face import GroupFace
 from .group_telegram import UPDATE_TYPES, GroupTelegram
 from .inbox_write import InboxPending, InboxWrites
-from .live_progress import LiveProgress
+from .live_progress import LiveProgress, PAUSE_REASONS
 from .ledger import (
     Clarification, INBOX_HEADERS, MONEY_ACTIONS, MOSCOW, PLAN_SCHEMA, TELEGRAM_EVENT, action_catalog,
     ledger_rows, revised_quantity, sheets_timestamp, summarize_query, value_at,
@@ -78,6 +78,15 @@ AMOUNT_VALUE = re.compile(
 )
 
 
+def accepts_personal_message(owner, message, since, test_text=None):
+    chat = message.get("chat", {})
+    author = message.get("from", {})
+    sent = message.get("date")
+    return (chat.get("type") == "private" and type(chat.get("id")) is int and chat["id"] == owner
+            and type(author.get("id")) is int and author["id"] == owner and not author.get("is_bot")
+            and type(sent) is int and sent >= since and (test_text is None or message.get("text") == test_text))
+
+
 def verify_ledger_schema(sheets):
     if sheets.read(f"'{INBOX}'!A1:H1") != [INBOX_HEADERS] or sheets.read(f"'{EVENTS}'!I1") != [["ID входящего"]]:
         raise ProviderError("Google Sheets", "unsupported ledger schema")
@@ -108,6 +117,56 @@ def retryable(error):
     return error.status in {"connection", 408, 429} or (
         type(error.status) is int and 500 <= error.status < 600
     )
+
+
+REVIEW_PHASES = {
+    "ocr": "распознавание изображения",
+    "plan": "подготовка черновика",
+    "prepare": "подготовка записи",
+    "review": "проверка плана",
+    "receipt_review": "проверка позиций и итога по фото чека",
+    "approval": "согласование черновика",
+    "transcript_save": "сохранение распознанного текста во «Входящих»",
+    "question": "подготовка ответа по БАЗЕ",
+    "missing_reply": "проверка отсутствующего ответа",
+}
+
+
+@contextmanager
+def review_step(phase):
+    try:
+        yield
+    except ProviderError as error:
+        error.review_phase = phase
+        raise
+
+
+def report_review_failure(update_id, phase, error):
+    provider = error.provider if error.provider in {"OpenAI", "Apps Script", "Google Sheets", "Дневник"} else "other"
+    kind = error.transport if error.transport in {
+        "ConnectTimeout", "ReadTimeout", "Timeout", "ConnectionError", "SSLError", "ProxyError",
+    } else "ProviderError"
+    raw = error.status
+    if type(raw) is int and 400 <= raw <= 599:
+        status = raw
+        if raw == 429:
+            reason = "rate_limit"
+        elif raw in {401, 403}:
+            reason = "access"
+        elif raw == 408 or raw >= 500:
+            reason = "unavailable"
+        else:
+            reason = "review_failed"
+    else:
+        known = {
+            "connection": "unavailable", "invalid review": "invalid_response", "invalid response": "invalid_response",
+            "no plan": "no_plan", "review rejected": "review_rejected", "review unavailable": "unavailable",
+        }
+        status = raw if isinstance(raw, str) and raw in known else "other"
+        reason = known.get(status, "review_failed")
+    logging.warning("Diary review failure: update_id=%s stage=%s provider=%s type=%s status=%s category=%s",
+                    update_id, phase, provider, kind, status, reason)
+    return reason
 
 
 def media_mime(media):
@@ -352,13 +411,7 @@ class Bot:
                 time.sleep(30)
 
     def accepts_personal_update(self, update, since, test_text=None):
-        message = update.get("message", {})
-        chat = message.get("chat", {})
-        author = message.get("from", {})
-        sent = message.get("date")
-        return (chat.get("type") == "private" and type(chat.get("id")) is int and chat["id"] == self.owner
-                and type(author.get("id")) is int and author["id"] == self.owner and not author.get("is_bot")
-                and type(sent) is int and sent >= since and (test_text is None or message.get("text") == test_text))
+        return accepts_personal_message(self.owner, update.get("message", {}), since, test_text)
 
     def feedback_chat(self, update):
         message = update.get("message", {})
@@ -416,10 +469,10 @@ class Bot:
         if active and active[:2] == (update_id, chat):
             active[2].stage(label, detail)
 
-    def pause_progress(self, update_id, chat):
+    def pause_progress(self, update_id, chat, *, reason=None, stage=None, final=False):
         active = self._active_progress
         if active and active[:2] == (update_id, chat):
-            active[2].pause()
+            active[2].pause(reason, stage=stage, final=final)
 
     def route_update(self, update):
         update_id = update["update_id"]
@@ -558,7 +611,7 @@ class Bot:
             try:
                 guidance = self.diary_reviewer.advise_missing_reply(self.private_media_kind(message), saved, stage)
             except ProviderError as error:
-                logging.warning("Входящие Катрин: проверка отсутствующего ответа недоступна, статус=%s", error.status)
+                report_review_failure(update_id, "missing_reply", error)
         if self.diary_audits.get(update_id) is None:
             self.fail_diary_audit(update_id, {"chat": chat, "origin": origin, "unanswered": True,
                                             "source_saved": saved}, stage, guidance)
@@ -1205,18 +1258,26 @@ class Bot:
         }
         try:
             candidate = self.review_diary_plan(update_id, job, image, idx)
+        except (TelegramAccessRevoked, TelegramPollConflict):
+            raise
         except ProviderError as error:
-            if self.diary_reviewer is not None or job.get("question_base"):
+            phase = getattr(error, "review_phase", "review")
+            phase = phase if phase in REVIEW_PHASES else "review"
+            stage = REVIEW_PHASES[phase]
+            reason = report_review_failure(update_id, phase, error)
+            needs_audit = self.diary_reviewer is not None or bool(job.get("question_base"))
+            defer = not needs_audit and self.rules is not None and retryable(error)
+            self.pause_progress(update_id, chat, reason=reason, stage=stage, final=not defer)
+            if needs_audit:
                 if not job.get("question_base") and self.diary_audits is not None:
-                    self.unanswered_private(update_id, message, "проверка плана")
+                    self.unanswered_private(update_id, message, stage)
                 else:
-                    self.fail_diary_audit(update_id, job, "проверка плана", str(error))
+                    self.fail_diary_audit(update_id, job, stage, PAUSE_REASONS[reason])
                 return
-            if self.rules is not None and retryable(error):
+            if defer:
                 raise InboxPending() from None
             response = ("Входящее сохранено. Уточни текстом, что нужно записать или найти."
                         if error.status == "no plan" else MODEL_UNAVAILABLE)
-            self.pause_progress(update_id, chat)
             self.reply(update_id, chat, response, previous)
             return
         batch = candidate["batch"]
@@ -1266,8 +1327,9 @@ class Bot:
             if image:
                 self.progress_stage(update_id, job["chat"], "Повторно разбираю изображение" if feedback
                                     else "Распознаю изображение")
-            plan = self.model.plan(job["rules"], {**payload, "review_feedback": feedback} if feedback else payload,
-                                   schema, image)
+            with review_step("ocr" if image else "plan"):
+                plan = self.model.plan(job["rules"], {**payload, "review_feedback": feedback} if feedback else payload,
+                                       schema, image)
             continues = bool(previous and plan.get("continues"))
             continues_query = continues and previous.get("kind") == "diary_query"
             if ((plan["decision"] == "query" or continues_query) and (self.question_reviewer or self.diary_reviewer)
@@ -1275,12 +1337,14 @@ class Bot:
                 job["continues"] = continues
                 job["question_base"] = self.sheets.spreadsheet_id
                 job["extracted"] = plan.get("extracted")
-                return self.review_diary_question(update_id, job, feedback)
+                with review_step("question"):
+                    return self.review_diary_question(update_id, job, feedback)
             extracted = plan["extracted"] if image and plan["extracted"] else payload["transcript"]
-            batch, result, question, decision = self.prepare_plan(
-                update_id, job["chat"], plan, job["input_origin"], received, sent, payload["text"],
-                extracted, job["actions"], previous, job["revision"],
-            )
+            with review_step("prepare"):
+                batch, result, question, decision = self.prepare_plan(
+                    update_id, job["chat"], plan, job["input_origin"], received, sent, payload["text"],
+                    extracted, job["actions"], previous, job["revision"],
+                )
             query_result = result if decision == "query" else ""
             receipt_table = table_for_receipt(plan, decision, batch) if image else None
             label = "Исправленный черновик" if feedback else "Черновик"
@@ -1296,21 +1360,26 @@ class Bot:
                     break
                 self.progress_stage(update_id, job["chat"], "Проверяю позиции и итог по фото чека"
                                     if receipt_table else "Проверяю черновик")
-                result, feedback = self.diary_reviewer.review(
-                    payload, plan, decision, batch, result, job["actions"], job["rules"], image=image, receipt_table=receipt_table,
-                    on_revision=lambda detail: self.progress_stage(update_id, job["chat"], "Замечание к черновику", detail),
-                )
+                with review_step("receipt_review" if receipt_table else "review"):
+                    result, feedback = self.diary_reviewer.review(
+                        payload, plan, decision, batch, result, job["actions"], job["rules"], image=image,
+                        receipt_table=receipt_table, on_revision=lambda detail: self.progress_stage(
+                            update_id, job["chat"], "Замечание к черновику", detail),
+                    )
                 if feedback:
                     continue
                 if batch:
                     batch = replace(batch, confirmation=result)
             if image and extracted and inbox_row is not None:
-                self.sheets.update(f"'{INBOX}'!F{inbox_row}", [[extracted]])
+                self.progress_stage(update_id, job["chat"], "Сохраняю распознанный текст во «Входящих»")
+                with review_step("transcript_save"):
+                    self.sheets.update(f"'{INBOX}'!F{inbox_row}", [[extracted]])
             return {**job, "origin": batch.origin if batch else job["origin"], "batch": asdict(batch) if batch else None,
                     "draft": result, "question": question, "decision": decision,
                     "continues": plan["continues"], "extracted": plan.get("extracted"), "query_result": query_result,
                     "receipt_table": receipt_table}
-        raise ProviderError("Дневник", "план не одобрен. " + feedback if feedback else "проверка плана недоступна")
+        with review_step("approval"):
+            raise ProviderError("Дневник", "review rejected" if feedback else "review unavailable")
 
     def question_model_call(self):
         if self.allow_model():
@@ -1384,7 +1453,7 @@ class Bot:
             if not feedback:
                 return {**job, "draft": draft, "decision": "query", "batch": None, "continues": continues,
                         "question": pending, "query_selection": selection, "unconfirmed_answer": True}
-        raise ProviderError("Дневник", "ответ по БАЗЕ не одобрен. " + feedback)
+        raise ProviderError("Дневник", "review rejected")
 
     def verify_question_reply(self, update_id, job):
         receipt = job["receipt"]

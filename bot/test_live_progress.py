@@ -12,7 +12,7 @@ from unittest.mock import DEFAULT, MagicMock, Mock, patch
 from .diary_review import DiaryAudits, DiaryReviewer
 from .live_progress import FINISHED, LiveProgress
 from .main import Bot
-from .providers import Telegram
+from .providers import ProviderError, Telegram
 from .test_intake_guards import MediaGoogle, plan
 from .test_manifest_question_flow import OwnerWorkbook
 from .test_tracker import NOW, event
@@ -175,6 +175,56 @@ class LiveDiaryTest(unittest.TestCase):
         self.assertEqual(self.critic.plan.call_args.args[1]["telegram_receipt_table"][1][0], "Хлеб")
         self.assertEqual(self.bot.diary_audits.get(41), ("done", {}))
         self.assertIsNone(self.bot.live_progress.pending(7, 41))
+
+    def failed_photo(self, expected_phase, public_stage):
+        with self.assertLogs(level="WARNING") as logs:
+            self.process_receipt_table_twice()
+        card, alert = self.messages.values()
+        self.assertIn("Обработка приостановлена.", card["text"])
+        self.assertIn(f"Этап — {public_stage}.", card["text"])
+        self.assertNotIn(FINISHED, card["text"])
+        self.assertIn(public_stage, alert["text"])
+        self.assertFalse(self.sheets.events)
+        self.assertEqual(len(self.sheets.inbox), 1)
+        self.assertTrue(any(f"update_id=41 stage={expected_phase} " in line for line in logs.output))
+        combined = "\n".join([card["text"], alert["text"], *logs.output])
+        self.assertNotIn("PRIVATE", combined)
+        return card["text"], logs.output
+
+    def test_receipt_pause_distinguishes_image_model_failure(self):
+        self.model.plan.side_effect = ProviderError("OpenAI", 503, transport="PRIVATE transport")
+        card, logs = self.failed_photo("ocr", "распознавание изображения")
+        self.assertIn("Сервис временно недоступен.", card)
+        self.assertTrue(any("provider=OpenAI type=ProviderError status=503" in line for line in logs))
+
+    def test_receipt_pause_distinguishes_unavailable_reviewer(self):
+        self.critic.plan.side_effect = ProviderError("OpenAI", 429)
+        card, _ = self.failed_photo("receipt_review", "проверка позиций и итога по фото чека")
+        self.assertIn("Сервис временно ограничил число запросов.", card)
+
+    def test_receipt_pause_keeps_public_review_issue_after_repeated_rejections(self):
+        def reject(instructions, payload, *args):
+            if payload["phase"] == "missing_reply":
+                return {"next_step": "contact_developer"}
+            return {"verdict": "revise", "feedback": "PRIVATE reviewer instructions", "issue": "missing_fact", "reply": ""}
+
+        self.critic.plan.side_effect = reject
+        card, _ = self.failed_photo("approval", "согласование черновика")
+        self.assertIn("Проверяющая модель не подтвердила черновик.", card)
+        self.assertIn("Сверю, все ли факты из сообщения попали в черновик.", card)
+        self.assertEqual(self.model.plan.call_count, 3)
+
+    def test_receipt_pause_distinguishes_transcript_storage_after_approval(self):
+        original = self.sheets.update
+
+        def update(area, values):
+            if area.startswith("'Входящие'!F"):
+                raise ProviderError("Apps Script", "PRIVATE storage body")
+            return original(area, values)
+
+        with patch.object(self.sheets, "update", side_effect=update):
+            _, logs = self.failed_photo("transcript_save", "сохранение распознанного текста во «Входящих»")
+        self.assertTrue(any("provider=Apps Script type=ProviderError status=other" in line for line in logs))
 
     def test_receipt_shows_current_stage_while_each_external_operation_is_pending(self):
         capture = self.bot.capture

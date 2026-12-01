@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: 2026 System Rich contributors
 # SPDX-License-Identifier: AGPL-3.0-only
 
+import json
 import os
 from pathlib import Path
 import sys
@@ -340,3 +341,122 @@ class KatrinServiceTests(unittest.TestCase):
                            katrin_service.ROUTE_SECRETS["erexobot"]: "reserve-synthetic"}
                 self.assertEqual(katrin_service.run_polling_route(reserve), "held")
                 self.worker.assert_called_once_with()
+
+
+class PersonalStartupCardsTest(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(TemporaryDirectory()))
+        self.env = personal_env(str(self.root))
+        data = self.root / "personal"
+        data.mkdir()
+        self.database = data / "bot.sqlite"
+        self.state = katrin_service.worker.Bot(MagicMock(), None, None, data, 7)
+        self.addCleanup(self.state.db.close)
+        self.state.bind_telegram_sources(29, "bot")
+        self.state.put("personal_destination", [7, "owner-book"])
+        self.audits = katrin_service.DiaryAudits(self.state.db)
+        katrin_service.worker.LiveProgress(self.database, None)
+        with self.state.db:
+            self.state.db.execute("CREATE TABLE personal_intake (id INTEGER PRIMARY KEY, payload TEXT NOT NULL)")
+        self.enterContext(patch.dict(sys.modules, requests=MagicMock()))
+        self.sleep = self.enterContext(patch.object(katrin_service, "sleep"))
+        self.enterContext(patch("bot.live_progress.time.sleep"))
+        self.sheets = self.enterContext(patch.object(katrin_service, "ScriptSheets")).return_value
+        self.sheets.read.side_effect = [[katrin_service.worker.INBOX_HEADERS], [["ID входящего"]], [], [["tg-7-10"]]]
+        self.run = self.enterContext(patch.object(katrin_service.worker.Bot, "run"))
+        self.methods = []
+        self.edits = []
+        self.edit_error = None
+        self.identity = 29
+        self.enterContext(patch.object(katrin_service.Telegram, "api", side_effect=self.api))
+
+    def api(self, method, body, **kwargs):
+        self.methods.append(method)
+        if method == "getMe":
+            return {"id": self.identity, "is_bot": True, "username": "KatrinMalinBot"}
+        if method == "getWebhookInfo":
+            return {"url": ""}
+        self.assertEqual(method, "editMessageText")
+        self.edits.append(dict(body))
+        if self.edit_error:
+            raise self.edit_error
+        return {"chat": {"id": body["chat_id"]}, "message_id": body["message_id"], "text": body["text"]}
+
+    def queue_card(self, update_id=41, *, message_id=555, finished=False, queued=True, deferred=False, **message_fields):
+        message = {"message_id": update_id + 4, "message_thread_id": 8, "chat": {"id": 7, "type": "private"},
+                   "from": {"id": 7}, "date": int(self.env["KATRIN_PERSONAL_START_AT"]), "text": "fixture",
+                   **message_fields}
+        update = {"update_id": update_id, "message": message}
+        self.state.receive([update])
+        with self.state.db:
+            if deferred:
+                self.state.inbox_writes.defer(update_id, 7, message, katrin_service.datetime.now(katrin_service.worker.MOSCOW))
+            elif queued:
+                self.state.db.execute("INSERT INTO personal_intake VALUES (?, ?)", (update_id, json.dumps(update)))
+            self.state.db.execute("""
+                INSERT INTO live_progress (chat_id, update_id, thread_id, source_id, message_id, attempts, finished)
+                VALUES (7, ?, 8, ?, ?, 1, ?)
+            """, (update_id, message["message_id"], message_id, finished))
+
+    def test_existing_card_updates_before_timed_out_preflight_and_pauses_in_place(self):
+        self.queue_card()
+        order = []
+
+        def timeout(area):
+            order.append(len(self.edits))
+            raise ProviderError("Apps Script", "connection", transport="ReadTimeout")
+
+        self.sheets.read.side_effect = timeout
+        self.assertEqual(katrin_service.run_personal_route(self.env, "live"), "startup_provider_unavailable")
+        self.assertEqual(order, [1, 2])
+        self.assertEqual(self.methods, ["getMe", "getWebhookInfo"] + ["editMessageText"] * 3)
+        self.assertEqual([(b["chat_id"], b["message_id"]) for b in self.edits], [(7, 555)] * 3)
+        for text, expected in zip([b["text"] for b in self.edits], ["в очереди", "повторю", "приостановлена"]):
+            self.assertIn(expected, text)
+        self.run.assert_not_called()
+        self.sleep.assert_called_once_with(20)
+
+    def test_deferred_card_and_temporary_edit_failure_do_not_hold_workbook_or_worker(self):
+        self.queue_card(deferred=True)
+        self.edit_error = ProviderError("Telegram", 503)
+        self.assertEqual(katrin_service.run_personal_route(self.env, "live"), "stopped")
+        self.assertEqual(self.methods, ["getMe", "getWebhookInfo", "editMessageText"])
+        self.assertEqual(self.edits[0]["message_id"], 555)
+        self.assertEqual(self.sheets.read.call_count, 4)
+        self.run.assert_called_once()
+
+    def test_foreign_stale_finished_unacknowledged_and_unqueued_cards_are_ignored(self):
+        self.queue_card(41, **{"from": {"id": 8}})
+        self.queue_card(42, date=int(self.env["KATRIN_PERSONAL_START_AT"]) - 1)
+        self.queue_card(43, finished=True)
+        self.queue_card(44, message_id=None)
+        self.queue_card(45, queued=False)
+        self.queue_card(46)
+        self.audits.save(46, "done", {})
+        self.assertEqual(katrin_service.run_personal_route(self.env, "live"), "stopped")
+        self.assertEqual(self.methods, ["getMe", "getWebhookInfo"])
+        self.run.assert_called_once()
+
+    def test_mismatched_saved_bot_and_workbook_cannot_edit_or_poll(self):
+        self.queue_card()
+        self.identity = 42
+        self.assertEqual(katrin_service.run_personal_route(self.env, "live"), "destination_mismatch")
+        self.sheets.read.assert_not_called()
+        self.identity = 29
+        self.state.put("personal_destination", [7, "other-book"])
+        self.assertEqual(katrin_service.run_personal_route(self.env, "live"), "destination_mismatch")
+        self.assertFalse(self.edits)
+        self.run.assert_not_called()
+
+    def test_revocation_or_conflict_during_startup_edit_holds_even_a_second_start(self):
+        self.queue_card()
+        for error in (TelegramAccessRevoked(), TelegramPollConflict()):
+            with self.subTest(status=error.status):
+                self.edit_error = error
+                self.methods.clear()
+                self.assertEqual(katrin_service.run_personal_route(self.env, "live"), f"http_{error.status}")
+                self.assertEqual(katrin_service.run_personal_route(self.env, "live"), "held")
+                self.assertEqual(self.methods, ["getMe", "getWebhookInfo", "editMessageText"])
+                self.sheets.read.assert_not_called()
+                self.run.assert_not_called()
+                (self.root / katrin_service.ROUTE_HOLD).unlink()
