@@ -27,6 +27,11 @@ class TelegramAccessRevoked(ProviderError):
         super().__init__("Telegram", 401)
 
 
+class TelegramPollConflict(ProviderError):
+    def __init__(self):
+        super().__init__("Telegram", 409)
+
+
 class TelegramFloodWait(ProviderError):
     def __init__(self, retry_after):
         super().__init__("Telegram", 429)
@@ -88,8 +93,13 @@ class Telegram:
         options = {"data": body, **kwargs} if "files" in kwargs else {"json": body}
         chat = body.get("chat_id")
         delivery = method in {"sendMessage", "sendVoice", "sendDocument"} and type(chat) is int and chat > 0
-        response = self._request("Telegram", "POST", f"{self.base}/bot{self.token}/{method}",
-                                 timeout=45, inspect_forbidden=delivery, inspect_rate_limit=True, **options)
+        try:
+            response = self._request("Telegram", "POST", f"{self.base}/bot{self.token}/{method}",
+                                     timeout=45, inspect_forbidden=delivery, inspect_rate_limit=True, **options)
+        except ProviderError as error:
+            if method == "getUpdates" and error.status == 409:
+                raise TelegramPollConflict() from None
+            raise
         try:
             result = response.json()
         except ValueError:
@@ -100,6 +110,8 @@ class Telegram:
             status = response.status_code if not response.ok else result.get("error_code", "request rejected")
             if status == 401:
                 self._reject_access()
+            if method == "getUpdates" and status == 409:
+                raise TelegramPollConflict()
             if status == 429:
                 retry = result.get("parameters", {}).get("retry_after")
                 if type(retry) is int and retry > 0:
