@@ -4,6 +4,7 @@
 import datetime as dt
 import os
 from pathlib import Path
+import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
@@ -12,8 +13,9 @@ from unittest.mock import Mock, patch
 from .event_write import EventWrite
 from .group_reports import build_report
 from .ledger import EVENT_FIELDS, INBOX_HEADERS, MOSCOW, QUERY_FIELDS, Clarification, action_catalog, ledger_rows, summarize_query
+from . import main as worker
 from .main import EVENT_UNCONFIRMED, Bot, attachment
-from .providers import ProviderError, RecipientUnavailable, Telegram
+from .providers import ProviderError, RecipientUnavailable, Telegram, TelegramAccessRevoked
 from .voice_check import VoiceCheck
 
 NOW = dt.datetime(2026, 11, 23, 14, 5, tzinfo=MOSCOW)
@@ -27,6 +29,52 @@ ACTIONS = {
     "Отжимание": ["Отжимание", "Физические упражнения", "повт.", 3.8, "", "", "Физические упражнения"],
     "Расход калорий": ["Расход калорий", "Учёт энергии", "ккал"],
 }
+
+
+class TelegramAccessHoldTest(unittest.TestCase):
+    def test_api_401_persists_across_restart_and_new_token_can_recover(self):
+        for http, payload in ((401, {}), (200, {"ok": False, "error_code": 401})):
+            with self.subTest(http=http), tempfile.TemporaryDirectory() as directory:
+                session = Mock()
+                session.request.side_effect = [
+                    Mock(status_code=http, ok=http == 200, json=Mock(return_value=payload)),
+                    Mock(status_code=200, ok=True, json=Mock(return_value={"ok": True, "result": []})),
+                ]
+                with patch.dict(sys.modules, requests=Mock()):
+                    for _ in range(2):
+                        telegram = Telegram(session, "synthetic-old", state_dir=directory)
+                        with self.assertRaises(TelegramAccessRevoked):
+                            telegram.api("getUpdates", {})
+                    session.request.assert_called_once()
+                    fresh = Telegram(session, "synthetic-new", state_dir=directory)
+                    self.assertEqual(fresh.api("getMe", {}), [])
+                    self.assertEqual(session.request.call_count, 2)
+
+    def test_polling_leaves_the_retry_loop_without_advancing_the_offset(self):
+        telegram = Mock()
+        telegram.api.side_effect = TelegramAccessRevoked()
+        with tempfile.TemporaryDirectory() as directory:
+            bot = Bot(telegram, None, None, Path(directory), 7)
+            try:
+                with patch.object(worker.time, "sleep", side_effect=AssertionError("unexpected retry")):
+                    with self.assertRaises(TelegramAccessRevoked):
+                        bot.run()
+                telegram.api.assert_called_once()
+                self.assertEqual(bot.get("offset", 0), 0)
+            finally:
+                bot.db.close()
+
+    def test_entry_point_parks_after_revocation_and_can_start_in_an_incident_hold(self):
+        with patch.object(worker, "run_worker", side_effect=TelegramAccessRevoked()) as run_worker, \
+                patch.object(worker, "Event") as event, patch.object(worker, "TELEGRAM_INCIDENT_PAUSED", False):
+            worker.main()
+            run_worker.assert_called_once_with()
+            event.return_value.wait.assert_called_once_with()
+        with patch.object(worker, "run_worker") as run_worker, patch.object(worker, "Event") as event, \
+                patch.object(worker, "TELEGRAM_INCIDENT_PAUSED", True):
+            worker.main()
+            run_worker.assert_not_called()
+            event.return_value.wait.assert_called_once_with()
 
 
 def event(kind, **fields):
@@ -408,7 +456,6 @@ class TelegramDeliveryTest(unittest.TestCase):
 
     def test_delivery_classifier_rejects_only_private_terminal_send_errors(self):
         session=Mock()
-        client=Telegram(session,"fixture-token")
         blocked="Forbidden: bot was blocked by the user"
         for method,chat,status,description,terminal in (
             ("sendVoice",22,403,blocked,True),
@@ -422,6 +469,7 @@ class TelegramDeliveryTest(unittest.TestCase):
             ("getUpdates",22,403,blocked,False),
         ):
             with self.subTest(method=method,chat=chat,status=status,description=description):
+                client = Telegram(session, "fixture-token")
                 session.request.return_value=self.response(status,{"ok":False,"description":description,"error_code":status})
                 with self.assertRaises(ProviderError) as captured:
                     client.api(method,{"chat_id":chat})

@@ -20,9 +20,17 @@ class KatrinServiceTests(unittest.TestCase):
         event = self.enterContext(patch.object(katrin_service, "Event"))
         self.wait = event.return_value.wait
 
-    def test_initial_release_runs_inspection_and_stays_idle(self):
-        self.inspect.return_value = 1
+    def test_incident_hold_skips_inspection_and_polling(self):
         with patch.dict(os.environ, PILOT, clear=True), patch("builtins.print"):
+            katrin_service.main()
+        self.inspect.assert_not_called()
+        self.worker.assert_not_called()
+        self.wait.assert_called_once_with()
+
+    def test_inspection_stays_idle_after_the_check(self):
+        self.inspect.return_value = 1
+        with patch.dict(os.environ, PILOT, clear=True), patch("builtins.print"), \
+                patch.object(katrin_service, "START_MODE", "inspect"):
             katrin_service.main()
         self.inspect.assert_called_once_with(["inspect"])
         self.wait.assert_called_once_with()
