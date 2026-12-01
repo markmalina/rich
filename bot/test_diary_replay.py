@@ -31,7 +31,7 @@ class DiaryReplayTest(unittest.TestCase):
         self.bot.put("question", self.previous_question)
         self.bot.put("response", self.previous_reply)
         self.model.plan.return_value = plan("record", events=[event("activity", action="Отжимание", quantity=13)])
-        self.critic.plan.return_value = {"verdict": "accept", "feedback": "", "reply": "Разобрала 13 отжиманий."}
+        self.critic.plan.return_value = {"verdict": "accept", "feedback": "", "reply": "Записала 13 отжиманий."}
         self.telegram.message.side_effect = lambda chat, text: {"chat": {"id": chat}, "text": text, "message_id": 700}
 
     def submit(self, text=None, number=41, user=7, **fields):
@@ -75,10 +75,13 @@ class DiaryReplayTest(unittest.TestCase):
         chat, result = self.telegram.message.call_args.args[:2]
         self.assertEqual(chat, 7)
         self.assertIn("учеб", result.lower())
-        self.assertIn("13", result)
+        self.assertIn("Проект ответа для обычной записи\n«Записала 13 отжиманий.»", result)
+        self.assertIn("Предложенные строки\n", result)
+        self.assertIn("Отжимание", result.split("Предложенные строки", 1)[1])
 
     def test_rejected_plan_gets_no_retry_and_no_approved_result(self):
-        self.critic.plan.return_value = {"verdict": "revise", "feedback": "Сверь число.", "reply": ""}
+        self.critic.plan.return_value = {"verdict": "revise", "feedback": "Внутренняя диагностическая подсказка.",
+                                        "issue": "quantity", "reply": ""}
         self.submit("/replay 2026-10-13 06:47 " + self.source)
         self.model.plan.assert_called_once()
         self.critic.plan.assert_called_once()
@@ -86,6 +89,19 @@ class DiaryReplayTest(unittest.TestCase):
         text = self.telegram.message.call_args.args[1]
         self.assertIn("учеб", text.lower())
         self.assertNotIn("отжиман", text.lower())
+        self.assertIn("число и единицу", text)
+        self.assertNotIn("диагностическая", text)
+        self.assertNotIn("Проект ответа", text)
+
+    def test_ignore_shows_reviewer_approved_reply_and_classification(self):
+        self.model.plan.return_value = plan("ignore", message="Исходный черновик планировщика.")
+        self.critic.plan.return_value = {"verdict": "accept", "feedback": "",
+                                         "reply": "Поняла, это пожелание на будущее."}
+        self.submit("/replay 2026-10-13 06:47 Интересная мысль.")
+        result = self.telegram.message.call_args.args[1]
+        self.assertIn("Проект ответа для обычной записи\n«Поняла, это пожелание на будущее.»", result)
+        self.assertIn("без события", result)
+        self.assertNotIn("Исходный черновик", result)
 
     def test_query_classification_cannot_start_a_real_diary_evidence_read(self):
         self.model.plan.return_value = plan("query", message="Назови последние события.")

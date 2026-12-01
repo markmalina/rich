@@ -104,17 +104,27 @@ def preview(bot, message, update_id):
     table = table_for_receipt(plan, decision, batch) if image else None
     if bot.allow_model():
         return "Проверяющая модель сейчас недоступна."
+    public_issues = []
     reply, feedback = bot.diary_reviewer.review(payload, plan, decision, batch, draft, actions, instructions,
-                                               image=image, receipt_table=table)
+                                               image=image, receipt_table=table, on_revision=public_issues.append)
     if feedback:
-        return "Проверяющая модель отклонила предложенный разбор."
+        body = "Проверяющая модель отклонила предложенный разбор."
+        return body + ("\nЗамечание к черновику\n«" + public_issues[0] + "»" if public_issues else "")
     if batch:
-        body = "Предложенные строки\n" + rows_preview(batch)
+        details = "Предложенные строки\n" + rows_preview(batch)
     elif decision == "clarify":
-        body = "Уточнение\n" + reply
+        details = "Решение · запросить уточнение."
     else:
-        body = "Сообщение без события."
-    return plain_receipt(body, table) if table else body
+        details = "Решение · сообщение без события."
+    if table:
+        details = plain_receipt(details, table)
+    heading = "Проект ответа для обычной записи"
+    if len(reply) + len(details) + len(heading) > 3600:
+        # Keep both the draft and the inspected rows visible within a single Telegram message.
+        room = max(1800, 3400 - len(details))
+        if len(reply) > room:
+            reply = reply[:room] + "… [показана часть ответа]"
+    return f"{heading}\n«{reply}»\n\n{details}"
 
 
 def respond(bot, update):
