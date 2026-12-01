@@ -24,7 +24,7 @@ class PersonalIntakeTest(unittest.TestCase):
     def setUp(self):
         self.directory = Path(self.enterContext(TemporaryDirectory()))
         self.session = SimpleNamespace(max_redirects=12)
-        self.enterContext(patch.dict(sys.modules, requests=SimpleNamespace(Session=lambda: nullcontext(self.session))))
+        self.enterContext(patch.dict(sys.modules, requests=SimpleNamespace(Session=lambda: nullcontext(self.session), RequestException=OSError)))
         self.telegram = Mock()
         self.bot = Bot(self.telegram, None, None, self.directory, 7, live_progress=Mock())
         self.addCleanup(self.bot.db.close)
@@ -74,6 +74,65 @@ class PersonalIntakeTest(unittest.TestCase):
         self.assertEqual(self.bot.get("offset"), 14)
         self.assertEqual(self.bot.get("personal_intake_offset"), 14)
 
+    def test_queued_ack_is_edited_while_first_is_busy_and_edit_finishes_before_handoff(self):
+        from .live_progress import ACCEPTED, LiveProgress
+        from .providers import Telegram
+
+        first_running, first_done, second_started = Event(), Event(), Event()
+        queued_edit_started, queued_edit_finished, final = Event(), Event(), Event()
+        deliveries = []
+        incoming = [update(101), update(102)]
+        telegram = Telegram(self.session, "fixture")
+        self.bot.telegram = telegram
+        self.bot.live_progress = LiveProgress(self.directory / "bot.sqlite", telegram, interval=0.005)
+
+        def request(_verb, url, *, json, **_kwargs):
+            method = url.rsplit("/", 1)[-1]
+            if method == "getUpdates":
+                if json["offset"] == 0:
+                    result = [incoming[0]]
+                elif json["offset"] == 102:
+                    self.assertTrue(first_running.wait(3))
+                    result = [incoming[1]]
+                else:
+                    self.assertTrue(final.wait(3))
+                    raise KeyboardInterrupt
+            elif method == "sendMessage":
+                deliveries.append(dict(json))
+                source = json.get("reply_parameters", {}).get("message_id", 0)
+                result = {"message_id": 500 + source, "chat": {"id": 7}, "text": json["text"]}
+            else:
+                self.assertEqual(method, "editMessageText")
+                if json["message_id"] == 602 and "очеред" in json["text"].lower():
+                    self.assertFalse(queued_edit_finished.is_set(), "late queue edit after handoff")
+                    queued_edit_started.set()
+                    self.assertTrue(first_done.wait(3))
+                    self.assertFalse(second_started.wait(0.03), "active worker overtook in-flight queue edit")
+                    queued_edit_finished.set()
+                result = {"message_id": json["message_id"], "chat": {"id": 7}, "text": json["text"]}
+            return Mock(ok=True, status_code=200, json=Mock(return_value={"ok": True, "result": result}))
+
+        def handle(item):
+            number = item["update_id"]
+            if number == 101:
+                first_running.set()
+                self.assertTrue(queued_edit_started.wait(3), "second card stayed at acknowledgement")
+            else:
+                second_started.set()
+                self.assertTrue(queued_edit_finished.is_set())
+            self.bot.progress_stage(number, 7, "Готовлю ответ")
+            telegram.message(7, f"Ответ {number}")
+            (first_done if number == 101 else final).set()
+
+        self.session.request = request
+        with (patch("bot.personal_intake.QUEUE_EDIT_INTERVAL", 0.02),
+              patch.object(self.bot, "route_update", side_effect=handle), self.assertRaises(KeyboardInterrupt)):
+            self.bot.run(personal_since=100)
+        self.assertEqual([x.get("reply_parameters", {}).get("message_id") for x in deliveries if x["text"] == ACCEPTED],
+                         [101, 102])
+        self.assertEqual([x["text"] for x in deliveries if x["text"].startswith("Ответ")],
+                         ["Ответ 101", "Ответ 102"])
+
     def test_shared_poller_acknowledges_whole_eligible_batch_before_first_handler(self):
         items = [update(5), update(6, kind="supergroup"), update(7, owner=99), update(8)]
         self.telegram.api.side_effect = [items, KeyboardInterrupt()]
@@ -104,9 +163,12 @@ class PersonalIntakeTest(unittest.TestCase):
         self.telegram.api.side_effect = after_restart
         restarted = Bot(self.telegram, None, None, self.directory, 7, live_progress=Mock())
         self.addCleanup(restarted.db.close)
-        with patch.object(restarted, "process_update", side_effect=lambda _: processed.set()) as process:
-            with self.assertRaises(KeyboardInterrupt):
-                restarted.run(personal_since=100)
+        waiting_edit = Event()
+        restarted.live_progress.waiting_card.return_value.refresh_waiting.side_effect = lambda _: waiting_edit.set()
+        with (patch.object(restarted, "process_update", side_effect=lambda _: processed.set()) as process,
+              patch.object(restarted, "reconcile_inbox", side_effect=lambda _: self.assertTrue(waiting_edit.wait(2))),
+              patch("bot.personal_intake.QUEUE_EDIT_INTERVAL", 0.02), self.assertRaises(KeyboardInterrupt)):
+            restarted.run(personal_since=100)
         process.assert_called_once_with(update(12))
         restarted.live_progress.ack.assert_called_once_with(12, 7, None, source_id=12)
         self.assertEqual(restarted.get("offset"), 13)
@@ -120,6 +182,30 @@ class PersonalIntakeTest(unittest.TestCase):
                     self.bot.run(personal_since=100)
                 self.assertEqual(self.telegram.api.call_count, 1)
                 self.bot.live_progress.ack.assert_not_called()
+
+    def test_queue_editor_propagates_incidents_and_isolates_optional_failures(self):
+        for error in (TelegramAccessRevoked(), TelegramPollConflict(), ValueError("fixture")):
+            with self.subTest(error=error), patch("bot.personal_intake.QUEUE_EDIT_INTERVAL", 0.005):
+                intake = PersonalIntake(self.bot, 100, None, retryable)
+                card = Mock()
+                card.refresh_waiting.side_effect = error
+                intake.waiting[5] = card
+                intake.editor.start()
+                try:
+                    with intake.condition:
+                        self.assertTrue(intake.condition.wait_for(lambda: intake.failure or not intake.waiting, timeout=1))
+                        if isinstance(error, ProviderError):
+                            self.assertIs(intake.failure, error)
+                            self.assertTrue(intake.stopping.is_set())
+                        else:
+                            self.assertIsNone(intake.failure)
+                            self.assertFalse(intake.stopping.is_set())
+                finally:
+                    with intake.condition:
+                        intake.stopping.set()
+                        intake.condition.notify_all()
+                    intake.editor.join()
+                card.refresh_waiting.assert_called_once_with(self.session)
 
     def test_poll_retry_after_and_second_refusal(self):
         self.telegram.api.side_effect = [TelegramFloodWait(37), ProviderError("Telegram", 503)]

@@ -378,6 +378,8 @@ class Bot:
             message = update["message"]
             self.live_progress.ack(update["update_id"], chat, message.get("message_thread_id"),
                                    source_id=message.get("message_id"))
+            return chat
+        return None
 
     def process_update(self, update):
         chat = self.feedback_chat(update)
@@ -1069,6 +1071,8 @@ class Bot:
         source = ("Telegram · голосовое" if mime == "audio/ogg" else "Telegram · фото" if mime else
                   "Telegram · вложение" if self.private_media_kind(message) != "text" else "Telegram · текст")
         file_ref = f"{origin}{suffix}" if media else ""
+        if mime in IMAGE_TYPES:
+            self.progress_stage(update_id, chat, "Сохраняю сообщение с фото во «Входящих»")
         idx = self.capture(origin, received, source, text, file_ref)
         if self.diary_audits is not None and (audit := self.diary_audits.get(update_id)):
             phase, job = audit
@@ -1116,6 +1120,8 @@ class Bot:
         original = None
         extracted = ""
         if media:
+            if mime in IMAGE_TYPES:
+                self.progress_stage(update_id, chat, "Открываю изображение")
             try:
                 original = self.save_receipt_file(origin, suffix, media)
             except ProviderError as error:
@@ -1156,6 +1162,8 @@ class Bot:
             self.progress_stage(update_id, chat, "Голосовое расшифровано")
 
         previous = self.get("question")
+        if mime in IMAGE_TYPES:
+            self.progress_stage(update_id, chat, "Читаю правила и справочник Дневника")
         revision = None
         if self.rules is None:
             instructions = self.instructions
@@ -1255,8 +1263,9 @@ class Bot:
         for attempt in range(attempts):
             if (attempt or feedback) and self.allow_model():
                 break
-            if image and not attempt and not feedback:
-                self.progress_stage(update_id, job["chat"], "Разбираю изображение")
+            if image:
+                self.progress_stage(update_id, job["chat"], "Повторно разбираю изображение" if feedback
+                                    else "Распознаю изображение")
             plan = self.model.plan(job["rules"], {**payload, "review_feedback": feedback} if feedback else payload,
                                    schema, image)
             continues = bool(previous and plan.get("continues"))
@@ -1285,7 +1294,8 @@ class Bot:
             if self.diary_reviewer:
                 if self.allow_model():
                     break
-                self.progress_stage(update_id, job["chat"], "Проверяю черновик")
+                self.progress_stage(update_id, job["chat"], "Проверяю позиции и итог по фото чека"
+                                    if receipt_table else "Проверяю черновик")
                 result, feedback = self.diary_reviewer.review(
                     payload, plan, decision, batch, result, job["actions"], job["rules"], image=image, receipt_table=receipt_table,
                     on_revision=lambda detail: self.progress_stage(update_id, job["chat"], "Замечание к черновику", detail),
@@ -1457,17 +1467,16 @@ class Bot:
         job = {**job, "receipt": {"message_id": receipt["message_id"], "text": text, "table": sent_table},
                "expected": expected}
         self.diary_audits.save(update_id, "sent", job)
+        if job.get("image"):
+            logging.info("Telegram photo reply: update=%s, receipt confirmed, text_matches=%s, "
+                         "native_table=%s, cells_match=%s",
+                         update_id, text == expected, rich, sent_table == table if rich else None)
         self.put("question", job["question"])
         self.advance_diary_audit(update_id, "sent", job)
 
     def send_diary_reply(self, update_id, chat, text, table):
         if table:
             rich_message = {"blocks": rich_blocks(text, table), "skip_entity_detection": True}
-            active = self._active_progress
-            if active and active[:2] == (update_id, chat):
-                edited = active[2].finish_rich(rich_message)
-                if edited is not None:
-                    return edited, text, True
             try:
                 receipt = self.telegram.api("sendRichMessage", {"chat_id": chat, "rich_message": rich_message})
                 return receipt, text, True
@@ -1677,7 +1686,8 @@ class Bot:
             self.reply(batch.update_id, batch.user, "Сохранила сообщение. Запись в Дневник пока не подтверждена. "
                        "Зафиксировала сбой для проверки.", batch.question)
             return
-        self.progress_stage(batch.update_id, batch.user, "Сверяю запись с БАЗОЙ")
+        self.progress_stage(batch.update_id, batch.user, "Записываю и сверяю покупку в Дневнике"
+                            if audit and audit[1].get("receipt_table") else "Сверяю запись с БАЗОЙ")
         result = self.verify_event(batch, self.sheets)
         text = EVENT_UNCONFIRMED
         if result == "verified":

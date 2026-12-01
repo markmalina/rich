@@ -16,7 +16,10 @@ from .providers import ProviderError, TelegramAccessRevoked, TelegramFloodWait, 
 ACCEPTED = "Принято, разбираю твоё сообщение…"
 FINISHED = "Всё, разобралась."
 PAUSED = "Обработка приостановлена."
-HTTP_TIMEOUT = 1.5
+# Telegram can already have displayed the ACK while its response body is in
+# transit. Give that non-idempotent receipt more time than a periodic edit.
+ACK_TIMEOUT = (2.5, 10)
+EDIT_TIMEOUT = (2.5, 5)
 
 
 class LiveProgress:
@@ -27,7 +30,9 @@ class LiveProgress:
         self.interval = interval
         self._lock = Lock()
         self._inflight = {}
+        self._unwritten = {}
         self._flood_until = 0.0
+        self._last_verified_edit = 0.0
         try:
             self._create_table()
         except sqlite3.Error:
@@ -55,14 +60,34 @@ class LiveProgress:
         return requests.Session()
 
     def _receipt(self, key):
+        with self._lock:
+            confirmed = self._unwritten.get(key)
         try:
             with self._db() as db:
-                return db.execute("""
+                row = db.execute("""
                     SELECT message_id, finished, retry_at FROM live_progress WHERE chat_id=? AND update_id=?
                 """, key).fetchone()
+                if row and confirmed:
+                    return row[0] or confirmed, row[1], row[2]
+                return row
         except sqlite3.Error:
             logging.warning("Progress receipt unavailable")
-            return None
+            return (confirmed, False, None) if confirmed else None
+
+    def _save_ack(self, key, message_id):
+        try:
+            with self._db() as db:
+                # The consumer can use the confirmed ID immediately while another
+                # connection holds the write lock; retry persistence at handoff.
+                db.execute("PRAGMA busy_timeout=100")
+                db.execute("UPDATE live_progress SET message_id=? WHERE chat_id=? AND update_id=?", (message_id, *key))
+        except sqlite3.Error:
+            with self._lock:
+                self._unwritten[key] = message_id
+            logging.warning("Telegram progress: confirmed ACK receipt awaiting local storage")
+        else:
+            with self._lock:
+                self._unwritten.pop(key, None)
 
     def pending(self, chat_id, update_id):
         try:
@@ -75,7 +100,13 @@ class LiveProgress:
             return None
 
     def _call(self, session, method, body):
-        return self.telegram.api(method, body, session=session, timeout=HTTP_TIMEOUT, progress_message=True)
+        timeout = ACK_TIMEOUT if method == "sendMessage" else EDIT_TIMEOUT
+        return self.telegram.api(method, body, session=session, timeout=timeout, progress_message=True)
+
+    def _flood_wait(self, retry_after):
+        with self._lock:
+            self._flood_until = max(self._flood_until, time.time() + retry_after)
+            return self._flood_until
 
     def ack(self, update_id, chat_id, thread_id=None, *, source_id=None):
         key = (chat_id, update_id)
@@ -88,6 +119,13 @@ class LiveProgress:
             receipt = self._receipt(key)
             return receipt[0] if receipt else None
         try:
+            receipt = self._receipt(key)
+            if receipt and (receipt[0] or receipt[1] or receipt[2] is None or receipt[2] > time.time()):
+                with self._lock:
+                    unsaved = self._unwritten.get(key)
+                if unsaved:
+                    self._save_ack(key, unsaved)
+                return receipt[0]
             with self._db() as db:
                 created = db.execute("""
                     INSERT OR IGNORE INTO live_progress (chat_id, update_id, thread_id, source_id, attempts, retry_at)
@@ -127,11 +165,11 @@ class LiveProgress:
             except (TelegramAccessRevoked, TelegramPollConflict):
                 raise
             except TelegramFloodWait as error:
-                self._flood_until = max(self._flood_until, time.time() + error.retry_after)
+                resume_at = self._flood_wait(error.retry_after)
                 with self._db() as db:
                     db.execute("""
                         UPDATE live_progress SET retry_at=? WHERE chat_id=? AND update_id=? AND attempts=1
-                    """, (self._flood_until, *key))
+                    """, (resume_at, *key))
                 return None
             except ProviderError as error:
                 if error.status == 409:
@@ -141,11 +179,11 @@ class LiveProgress:
             if (not isinstance(result, dict) or not isinstance(result.get("chat"), dict)
                     or result["chat"].get("id") != chat_id
                     or type(result.get("message_id")) is not int or result["message_id"] <= 0
-                    or result.get("message_thread_id", thread_id) != thread_id):
+                    or (thread_id is not None and result.get("message_thread_id", thread_id) != thread_id)):
+                logging.warning("Telegram progress: ACK receipt unconfirmed")
                 return None
-            with self._db() as db:
-                db.execute("UPDATE live_progress SET message_id=? WHERE chat_id=? AND update_id=?",
-                           (result["message_id"], *key))
+            self._save_ack(key, result["message_id"])
+            logging.info("Telegram progress: ACK confirmed")
             return result["message_id"]
         except sqlite3.Error:
             logging.warning("Progress acknowledgement storage unavailable")
@@ -154,15 +192,28 @@ class LiveProgress:
             with self._lock:
                 self._inflight.pop(key).set()
 
+    def _card(self, update_id, chat_id, thread_id, source_id, message_id=None):
+        receipt = self._receipt((chat_id, update_id))
+        if receipt and receipt[0]:
+            message_id = receipt[0]
+        card = ProgressCard(self, update_id, chat_id, thread_id, source_id, message_id)
+        card.closed = bool(receipt[1]) if receipt else not message_id
+        card.retry_at = receipt[2] if receipt else None
+        return card
+
+    def waiting_card(self, update_id, chat_id, thread_id=None, *, source_id=None):
+        card = self._card(update_id, chat_id, thread_id, source_id)
+        if card.closed or (not card.message_id and card.retry_at is None):
+            return None
+        card.stage("Сообщение в очереди. Жду начала обработки…")
+        return card
+
     @contextmanager
     def open(self, update_id, chat_id, thread_id=None, *, source_id=None):
         message_id = self.ack(update_id, chat_id, thread_id, source_id=source_id)
-        card = ProgressCard(self, update_id, chat_id, thread_id, source_id, message_id)
+        card = self._card(update_id, chat_id, thread_id, source_id, message_id)
         try:
-            receipt = self._receipt((chat_id, update_id))
-            card.closed = not receipt or bool(receipt[1])
-            if not card.closed and (message_id or receipt[2] is not None):
-                card.retry_at = receipt[2]
+            if not card.closed and (card.message_id or card.retry_at is not None):
                 card.start()
             yield card
         finally:
@@ -187,6 +238,9 @@ class ProgressCard:
         self._last_text = ACCEPTED
         self._next_edit = 0.0
         self._failures = 0
+        self._held_since = None
+        self._retry_text = None
+        self._verified_edits = 0
         self._route_error = None
 
     def start(self):
@@ -227,7 +281,18 @@ class ProgressCard:
     def _edit(self, session, text, *, wait=False):
         if self._route_error is not None:
             raise self._route_error
-        if not self.message_id or text == self._last_text or self._failures >= 2:
+        if self._failures >= 2:
+            # Resume a temporary outage only after a different edit confirms
+            # that the route is operational. A permanent rejection stays held.
+            if self._held_since is None or self.progress._last_verified_edit <= self._held_since:
+                return
+            self._failures = 0
+            self._held_since = None
+            self._retry_text = None
+            logging.info("Telegram progress: edit route recovered")
+        if self._retry_text is not None and text not in {FINISHED, PAUSED}:
+            text = self._retry_text
+        if not self.message_id or text == self._last_text:
             return
         now = time.monotonic()
         remaining = max(self._next_edit - now, self.progress._flood_until - time.time())
@@ -240,7 +305,15 @@ class ProgressCard:
         body = {"chat_id": self.chat_id, "message_id": self.message_id, "text": text}
         self._next_edit = time.monotonic() + self.progress.interval
         try:
-            self.progress._call(session, "editMessageText", body)
+            result = self.progress._call(session, "editMessageText", body)
+            # The transport also accepts Telegram's idempotent 'not modified'
+            # acknowledgement. Chat edits normally return the resulting Message.
+            if result is not True and not (
+                isinstance(result, dict) and isinstance(result.get("chat"), dict)
+                and result["chat"].get("id") == self.chat_id and result.get("message_id") == self.message_id
+                and result.get("text") == text
+            ):
+                raise ProviderError("Telegram", "unconfirmed edit receipt")
         except (TelegramAccessRevoked, TelegramPollConflict) as error:
             self._route_error = error
             raise
@@ -249,31 +322,48 @@ class ProgressCard:
                 self._route_error = TelegramPollConflict()
                 raise self._route_error from None
             self._failures += 1
+            attempts = self._failures
+            self._next_edit = time.monotonic() + self.progress.interval
+            self._retry_text = text
             if isinstance(error, TelegramFloodWait):
-                self.progress._flood_until = max(self.progress._flood_until, time.time() + error.retry_after)
-            elif not (error.status in {"connection", 408, 429} or
-                      (type(error.status) is int and 500 <= error.status < 600)):
+                self.progress._flood_wait(error.retry_after)
+            transient = error.status in {"connection", 408, 429} or (
+                type(error.status) is int and 500 <= error.status < 600)
+            if not transient:
                 self._failures = 2
-            logging.warning("Telegram progress edit: %s", error.status)
+            elif self._failures >= 2:
+                self._held_since = time.monotonic()
+            logging.warning("Telegram progress edit: status=%s, transport=%s, attempts=%s",
+                            error.status, error.transport or "-", attempts)
         else:
             self._last_text = text
+            self._retry_text = None
+            self.progress._last_verified_edit = time.monotonic()
+            self._verified_edits += 1
+            if self._verified_edits == 1 or self._failures or text in {FINISHED, PAUSED}:
+                logging.info("Telegram progress: edit confirmed, receipt=%s, edits=%s, terminal=%s",
+                             "unchanged" if result is True else "message_match", self._verified_edits,
+                             text in {FINISHED, PAUSED})
             self._failures = 0
+
+    def refresh_waiting(self, session):
+        if self.closed:
+            return
+        if not self.message_id and self.retry_at is not None and time.time() >= self.retry_at:
+            self.message_id = self.progress.ack(self.update_id, self.chat_id, self.thread_id, source_id=self.source_id)
+            receipt = self.progress._receipt((self.chat_id, self.update_id))
+            self.retry_at = receipt[2] if receipt else None
+        self._edit(session, self._snapshot())
 
     def _refresh(self):
         try:
             with self.progress._session() as session:
                 session.max_redirects = 0
                 while not self._stop.wait(self.progress.interval):
-                    if not self.message_id and self.retry_at is not None and time.time() >= self.retry_at:
-                        self.message_id = self.progress.ack(self.update_id, self.chat_id, self.thread_id,
-                                                            source_id=self.source_id)
-                        if not self.message_id:
-                            receipt = self.progress._receipt((self.chat_id, self.update_id))
-                            self.retry_at = receipt[2] if receipt else None
-                            if self.retry_at is None:
-                                return
-                    self._edit(session, self._snapshot())
-                    if self._failures >= 2:
+                    self.refresh_waiting(session)
+                    if not self.message_id and self.retry_at is None:
+                        return
+                    if self._failures >= 2 and self._held_since is None:
                         return
         except (TelegramAccessRevoked, TelegramPollConflict) as error:
             self._route_error = error
@@ -286,36 +376,15 @@ class ProgressCard:
             raise self._route_error
 
     def _mark_finished(self):
+        key = (self.chat_id, self.update_id)
         try:
             with self.progress._db() as db:
-                db.execute("UPDATE live_progress SET finished=1 WHERE chat_id=? AND update_id=?",
-                           (self.chat_id, self.update_id))
+                db.execute("UPDATE live_progress SET finished=1, message_id=COALESCE(message_id, ?) "
+                           "WHERE chat_id=? AND update_id=?", (self.message_id, *key))
+            with self.progress._lock:
+                self.progress._unwritten.pop(key, None)
         except sqlite3.Error:
             logging.warning("Progress completion storage unavailable")
-
-    def finish_rich(self, rich_message):
-        if self.closed or not self.message_id:
-            return None
-        self._stop_refresh()
-        try:
-            result = self.progress.telegram.api("editMessageText", {
-                "chat_id": self.chat_id, "message_id": self.message_id, "rich_message": rich_message,
-            }, progress_message=True)
-        except (TelegramAccessRevoked, TelegramPollConflict, TelegramFloodWait):
-            raise
-        except ProviderError as error:
-            if error.provider == "Telegram" and error.status in {400, 404}:
-                return None
-            # The edit may have applied before a lost response. Prevent later
-            # status edits from overwriting the user's possibly delivered table.
-            self.closed = True
-            self._mark_finished()
-            raise
-        self.closed = True
-        self._mark_finished()
-        if not isinstance(result, dict) or result.get("message_id") != self.message_id:
-            raise ProviderError("Telegram", "rich edit receipt not confirmed")
-        return result
 
     def _close(self, text):
         if self.closed:
