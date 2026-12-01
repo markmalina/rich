@@ -2,17 +2,21 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 
 import base64
+from contextlib import contextmanager
 from hashlib import sha256
 import json
 import logging
 import math
 from pathlib import Path
 import re
+from threading import Event, Thread, local
+from time import monotonic
 from urllib.parse import quote, urlsplit
 
 SHEETS_URL = "https://sheets.googleapis.com/v4/spreadsheets"
 OPENAI_URL = "https://api.openai.com/v1"
 MAX_MEDIA = 18 * 1024 * 1024
+TYPING_INTERVAL = 3.5
 
 
 class ProviderError(RuntimeError):
@@ -78,6 +82,8 @@ class Telegram:
         self.token = token
         self._revoked = False
         self._revoked_marker = None
+        self._typing = local()
+        self._typing_resume_at = 0.0
         if state_dir is not None:
             fingerprint = sha256(token.encode()).hexdigest()
             self._revoked_marker = Path(state_dir) / ".telegram-auth" / fingerprint
@@ -92,23 +98,27 @@ class Telegram:
                 logging.error("Telegram: unable to persist the access hold")
         raise TelegramAccessRevoked() from None
 
-    def _request(self, provider, method, url, **kwargs):
+    def _request(self, provider, method, url, *, session=None, **kwargs):
         if self._revoked or (self._revoked_marker is not None and self._revoked_marker.exists()):
             raise TelegramAccessRevoked()
         try:
-            return request(self.session, provider, method, url, **kwargs)
+            return request(self.session if session is None else session, provider, method, url, **kwargs)
         except ProviderError as error:
             if error.status == 401:
                 self._reject_access()
             raise
 
-    def api(self, method, body, **kwargs):
+    def api(self, method, body, *, session=None, **kwargs):
         options = {"data": body, **kwargs} if "files" in kwargs else {"json": body}
         chat = body.get("chat_id")
+        active = getattr(self._typing, "current", None)
+        if active and active[0] == chat and method.startswith("send") and method != "sendChatAction":
+            active[1]()
         delivery = method in {"sendMessage", "sendVoice", "sendDocument"} and type(chat) is int and chat > 0
         try:
             response = self._request("Telegram", "POST", f"{self.base}/bot{self.token}/{method}",
-                                     timeout=45, inspect_forbidden=delivery, inspect_rate_limit=True, **options)
+                                     session=session, timeout=1.5 if method == "sendChatAction" else 45,
+                                     inspect_forbidden=delivery, inspect_rate_limit=True, **options)
         except ProviderError as error:
             if method == "getUpdates" and error.status == 409:
                 raise TelegramPollConflict() from None
@@ -133,7 +143,73 @@ class Telegram:
                     result.get("description") in ("Forbidden: bot was blocked by the user", "Forbidden: user is deactivated")):
                 raise RecipientUnavailable(chat)
             raise ProviderError("Telegram", status)
+        if "result" not in result:
+            raise ProviderError("Telegram", "missing result")
         return result["result"]
+
+    @contextmanager
+    def typing(self, chat_id, thread_id=None):
+        import requests
+
+        body = {"chat_id": chat_id, "action": "typing"}
+        if thread_id is not None:
+            body["message_thread_id"] = thread_id
+        stopped = Event()
+        with requests.Session() as session:
+            session.max_redirects = 0
+            retrying = False
+
+            def pulse():
+                nonlocal retrying
+                started = monotonic()
+                try:
+                    if self.api("sendChatAction", body, session=session) is not True:
+                        raise ProviderError("Telegram", "unconfirmed typing status")
+                except TelegramAccessRevoked:
+                    raise
+                except ProviderError as error:
+                    delay = TYPING_INTERVAL
+                    if isinstance(error, TelegramFloodWait):
+                        delay = max(delay, error.retry_after)
+                        self._typing_resume_at = monotonic() + delay
+                    transient = error.status in {"connection", 408, 429} or (
+                        type(error.status) is int and 500 <= error.status < 600)
+                    logging.warning("Telegram typing: %s", error.status)
+                    if retrying or not transient:
+                        return None
+                    retrying = True
+                    return delay
+                retrying = False
+                return max(0, TYPING_INTERVAL - (monotonic() - started))
+
+            def renew(delay):
+                try:
+                    while delay is not None and not stopped.wait(delay):
+                        delay = pulse()
+                except TelegramAccessRevoked:
+                    self._revoked = True
+
+            cooldown = self._typing_resume_at - monotonic()
+            delay = cooldown if cooldown > 0 else pulse()
+            if delay is None:
+                yield
+                return
+            heartbeat = Thread(target=renew, args=(delay,), name="telegram-typing", daemon=True)
+            heartbeat.start()
+
+            def stop():
+                stopped.set()
+                heartbeat.join()
+
+            previous = getattr(self._typing, "current", None)
+            self._typing.current = (chat_id, stop)
+            try:
+                yield
+            finally:
+                stop()
+                self._typing.current = previous
+                if self._revoked:
+                    raise TelegramAccessRevoked()
 
     def message(self, chat_id, text):
         return self.api("sendMessage", {"chat_id": chat_id, "text": text[:3900]})
