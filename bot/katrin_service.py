@@ -3,6 +3,7 @@
 
 """Stable Railway entry point for the Katrin service."""
 
+import json
 import os
 from pathlib import Path
 from threading import Event
@@ -68,10 +69,26 @@ def check_test_binding(env):
         return "production_anchor_missing"
     try:
         katrin_preflight.checked_id(production)
-        bound = worker.bound_base_ids(env.get("KATRIN_PRECHECK_BOUND_BASES", "{}"), None, production)
-        users = worker.pilot_user_ids(env.get("TRACKER_PILOT_USERS", "[]"))
-    except (ValueError, katrin_preflight.CheckFailed):
-        return "invalid_test_binding"
+    except katrin_preflight.CheckFailed:
+        return "production_anchor_invalid"
+
+    raw = env.get("KATRIN_PRECHECK_BOUND_BASES") or "{}"
+    try:
+        mapping = json.loads(raw)
+    except json.JSONDecodeError:
+        return "test_mapping_invalid_json"
+    if not isinstance(mapping, dict):
+        return "test_mapping_not_object"
+    if production in mapping.values():
+        return "test_mapping_contains_production"
+    try:
+        bound = worker.bound_base_ids(raw, None, production)
+    except ValueError:
+        return "test_mapping_invalid_entry"
+    try:
+        users = worker.pilot_user_ids(env.get("TRACKER_PILOT_USERS") or "[]")
+    except ValueError:
+        return "test_allowlist_invalid"
     selected = bound.keys() & users
     if not selected:
         return "test_binding_missing"

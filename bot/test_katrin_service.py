@@ -74,7 +74,7 @@ class KatrinServiceTests(unittest.TestCase):
         bridge = self.enterContext(patch.object(katrin_service.katrin_preflight, "inspect_bridge"))
         env = {"KATRIN_PRECHECK_WORKBOOK_ID": "production",
                "KATRIN_PRECHECK_BOUND_BASES": '{"41": "production"}', "TRACKER_PILOT_USERS": "[41]"}
-        self.assertEqual(katrin_service.check_test_binding(env), "invalid_test_binding")
+        self.assertEqual(katrin_service.check_test_binding(env), "test_mapping_contains_production")
         env["KATRIN_PRECHECK_BOUND_BASES"] = '{"41": "test-sheet"}'
         env["TRACKER_PILOT_USERS"] = "[]"
         self.assertEqual(katrin_service.check_test_binding(env), "test_binding_missing")
