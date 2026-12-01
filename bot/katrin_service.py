@@ -6,14 +6,16 @@
 from contextlib import closing
 from datetime import datetime
 import json
+import logging
 import os
 from pathlib import Path
+import re
 from threading import Event
 
 from . import katrin_preflight, main as worker
 from .onboarding import OAUTH_KEYS
-from .pilot_check import BOT_USERNAME, GOOGLE_EMAIL, KATRIN_TOKEN, KATRIN_USERNAMES
-from .providers import ProviderError, ScriptSheets, Telegram, TelegramAccessRevoked, TelegramPollConflict
+from .pilot_check import BOT_USERNAME, GOOGLE_EMAIL, KATRIN_TOKEN, KATRIN_USERNAMES, verify_telegram
+from .providers import Model, ProviderError, ScriptSheets, Telegram, TelegramAccessRevoked, TelegramPollConflict
 
 
 # Change the operating mode through a reviewed Rich release.
@@ -26,6 +28,7 @@ PROBE_MESSAGE_ID = 40120261201
 ACTIVE_BOT = "KATRIN_ACTIVE_BOT"
 ROUTE_HOLD = ".katrin-telegram-hold"
 MAIN_BOT = "katrinmalinbot"
+PERSONAL_MODE = "KATRIN_PERSONAL_MODE"
 ROUTE_SECRETS = {
     MAIN_BOT: KATRIN_TOKEN,
     "erexobot": "KATRIN_RESERVE_EREXO_TOKEN",
@@ -269,11 +272,82 @@ def run_polling_route(env):
     return "stopped"
 
 
+def run_personal_route(env, mode):
+    import fcntl
+    import requests
+
+    profile = env.get("TRACKER_OWNER_ID", "")
+    since = env.get("KATRIN_PERSONAL_START_AT", "")
+    expected = env.get(BOT_USERNAME, "").strip().removeprefix("@").casefold()
+    if (expected != MAIN_BOT or env.get(ACTIVE_BOT) != MAIN_BOT
+            or not re.fullmatch(r"[1-9][0-9]{0,17}", profile)
+            or not re.fullmatch(r"[1-9][0-9]{9}", since)
+            or not all(env.get(key) for key in (KATRIN_TOKEN, "OPENAI_API_KEY", "TRACKER_DATA_DIR"))):
+        return "configuration_required"
+    try:
+        production = katrin_preflight.checked_id(env.get("TRACKER_SPREADSHEET_ID"))
+        if production != env.get("KATRIN_PRECHECK_WORKBOOK_ID"):
+            return "destination_mismatch"
+        target = katrin_preflight.checked_id(env.get("KATRIN_PERSONAL_TEST_BOOK")) if mode == "closed" else production
+    except katrin_preflight.CheckFailed:
+        return "configuration_required"
+    if mode == "closed" and target == production:
+        return "test_target_is_production"
+
+    root = Path(env["TRACKER_DATA_DIR"])
+    root.mkdir(parents=True, exist_ok=True)
+    hold = root / ROUTE_HOLD
+    with (root / ".katrin-route.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if hold.exists():
+            return "held"
+        data = root / ("personal-closed" if mode == "closed" else "personal")
+        data.mkdir(mode=0o700, exist_ok=True)
+        with requests.Session() as session:
+            session.max_redirects = 0
+            try:
+                sheets = ScriptSheets(session, env["KATRIN_PRECHECK_BRIDGE_URL"], env["KATRIN_PRECHECK_BRIDGE_TOKEN"], target)
+                worker.verify_ledger_schema(sheets)
+                if mode == "live" and not any(
+                        row and str(row[0]).startswith(f"tg-{profile}-") for row in sheets.read("'Входящие'!A2:A")):
+                    return "owner_history_unconfirmed"
+                telegram = Telegram(session, env[KATRIN_TOKEN], state_dir=root)
+                account = verify_telegram(telegram, MAIN_BOT)
+                model = Model(session, env["OPENAI_API_KEY"], "gpt-5.4-mini", "gpt-transcribe", "ru")
+                bot = worker.Bot(telegram, sheets, model, data, int(profile))
+                with closing(bot.db):
+                    bot.bind_telegram_sources(account["id"], "bot")
+                    destination = [int(profile), target]
+                    if bot.get("personal_destination", destination) != destination:
+                        return "destination_mismatch"
+                    bot.put("personal_destination", destination)
+                    bot.agent_name = "Катрин"
+                    logging.info("Katrin personal: %s profile and workbook verified", mode)
+                    bot.run(personal_since=int(since))
+            except (TelegramAccessRevoked, TelegramPollConflict) as error:
+                hold.touch(mode=0o600, exist_ok=True)
+                return f"http_{error.status}"
+            except ProviderError as error:
+                logging.warning("Katrin personal: %s", error)
+                return "provider_unavailable"
+    return "stopped"
+
+
 def main():
     if os.environ.get("RAILWAY_SERVICE_NAME") != "katrin-bot":
         raise SystemExit("Katrin launcher requires the katrin-bot Railway service")
 
     if START_MODE == "paused":
+        mode = os.environ.get(PERSONAL_MODE, "")
+        if mode in {"closed", "live"}:
+            logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
+            try:
+                status = run_personal_route(os.environ, mode)
+            except Exception as error:
+                status = type(error).__name__
+            print(f"Katrin personal: {status}; polling disabled", flush=True)
+            Event().wait()
+            return
         if os.environ.get(TEST_BASE_ID):
             report = check_google_test_base(os.environ)
             print(f"Katrin Google test base: {json.dumps(report, sort_keys=True)}", flush=True)
