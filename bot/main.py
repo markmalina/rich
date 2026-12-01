@@ -43,6 +43,7 @@ ROOT = Path(__file__).resolve().parents[1]
 IMAGE_TYPES = {"image/jpeg": ".jpg", "image/png": ".png", "image/webp": ".webp"}
 REQUIRED = ("TELEGRAM_BOT_TOKEN", "TRACKER_DATA_DIR")
 TELEGRAM_INCIDENT_PAUSED = True
+RESTORED_BOT_CHECK = True
 LEDGER_REQUIRED = ("TRACKER_SPREADSHEET_ID",)
 LEDGER_UNAVAILABLE = "Запись в «БАЗУ» пока недоступна. Пришли сообщение заново после её подключения."
 EVENT_UNCONFIRMED = "Входящее сохранено. Запись в «События» ещё проверяю."
@@ -906,9 +907,63 @@ class Bot:
         self.telegram.message(chat, text)
 
 
+
+def check_restored_bots(env):
+    """Check only the two owner-confirmed tokens while message intake is paused."""
+    if env.get("RAILWAY_SERVICE_NAME") != "tracker-bot" or not env.get("TRACKER_DATA_DIR"):
+        return {"probe": "configuration_required"}
+
+    import requests
+
+    directory = Path(env["TRACKER_DATA_DIR"])
+    claim = directory / ".legacy-bots-20261201-token-refresh"
+    try:
+        with claim.open("x") as mark:
+            mark.write("started\n")
+            mark.flush()
+            os.fsync(mark.fileno())
+        fd = os.open(directory, os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    except FileExistsError:
+        return {"probe": "already_claimed"}
+    except OSError:
+        return {"probe": "state_unavailable"}
+
+    result = {}
+    targets = (("rx", "TELEGRAM_BOT_TOKEN", "ErexoBot"),
+               ("former_katrin", "KATRIN_TELEGRAM_BOT_TOKEN", "KatrinMalinaBot"))
+    for label, variable, expected in targets:
+        token = env.get(variable)
+        if not token:
+            result[label] = "token_missing"
+            continue
+        with requests.Session() as session:
+            session.max_redirects = 0
+            try:
+                account = Telegram(session, token, state_dir=directory).api("getMe", {})
+            except ProviderError as error:
+                status = error.status
+                result[label] = f"http_{status}" if type(status) is int and 400 <= status < 600 else "transport_error"
+                break
+            except (TypeError, KeyError, ValueError):
+                result[label] = "invalid_response"
+                break
+        if (not isinstance(account, dict) or account.get("is_bot") is not True
+                or type(account.get("id")) is not int or account["id"] <= 0
+                or str(account.get("username", "")).casefold() != expected.casefold()):
+            result[label] = "identity_mismatch"
+            break
+        result[label] = "verified"
+    return result
+
 def main():
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
     if TELEGRAM_INCIDENT_PAUSED:
+        if RESTORED_BOT_CHECK:
+            print("Legacy bot identity: " + json.dumps(check_restored_bots(os.environ), sort_keys=True), flush=True)
         logging.warning("Telegram: polling paused by incident hold")
         Event().wait()
         return
