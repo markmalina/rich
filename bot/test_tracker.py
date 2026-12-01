@@ -8,7 +8,7 @@ import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 from .event_write import EventWrite
 from .group_reports import build_report
@@ -71,7 +71,8 @@ class TelegramAccessHoldTest(unittest.TestCase):
             run_worker.assert_called_once_with()
             event.return_value.wait.assert_called_once_with()
         with patch.object(worker, "run_worker") as run_worker, patch.object(worker, "Event") as event, \
-                patch.object(worker, "TELEGRAM_INCIDENT_PAUSED", True):
+                patch.object(worker, "TELEGRAM_INCIDENT_PAUSED", True), \
+                patch.object(worker, "RESTORED_BOT_CHECK", False):
             worker.main()
             run_worker.assert_not_called()
             event.return_value.wait.assert_called_once_with()
@@ -79,6 +80,30 @@ class TelegramAccessHoldTest(unittest.TestCase):
 
 def event(kind, **fields):
     return {"kind": kind, **dict.fromkeys(EVENT_FIELDS), **fields}
+
+
+class RestoredBotCheckTest(unittest.TestCase):
+    def setUp(self):
+        directory = self.enterContext(tempfile.TemporaryDirectory())
+        self.enterContext(patch.dict(sys.modules, requests=MagicMock()))
+        self.api = self.enterContext(patch.object(worker, "Telegram")).return_value.api
+        self.env = {"RAILWAY_SERVICE_NAME": "tracker-bot", "TRACKER_DATA_DIR": directory,
+                    "TELEGRAM_BOT_TOKEN": "synthetic-rx", "KATRIN_TELEGRAM_BOT_TOKEN": "synthetic-katrin"}
+
+    def test_both_identities_are_verified_once_without_polling(self):
+        self.api.side_effect = [
+            {"id": 11, "is_bot": True, "username": "ErexoBot"},
+            {"id": 12, "is_bot": True, "username": "KatrinMalinaBot"},
+        ]
+        self.assertEqual(worker.check_restored_bots(self.env), {"rx": "verified", "former_katrin": "verified"})
+        self.assertEqual(worker.check_restored_bots(self.env), {"probe": "already_claimed"})
+        self.assertEqual([call.args for call in self.api.call_args_list], [("getMe", {}), ("getMe", {})])
+
+    def test_first_refusal_holds_both_routes(self):
+        self.api.side_effect = ProviderError("Telegram", 401)
+        self.assertEqual(worker.check_restored_bots(self.env), {"rx": "http_401"})
+        self.assertEqual(worker.check_restored_bots(self.env), {"probe": "already_claimed"})
+        self.api.assert_called_once_with("getMe", {})
 
 
 class LedgerTest(unittest.TestCase):
