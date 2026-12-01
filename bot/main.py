@@ -139,8 +139,9 @@ def attachment(message):
 
 class Bot:
     def __init__(self, telegram, sheets, model, directory, owner, provisioner=None, event_writes=None,
-                 inbox_writes=None, *, source_bot_id=None, original_archive=None):
+                 inbox_writes=None, *, source_bot_id=None, original_archive=None, typing=None):
         self.telegram = telegram
+        self.typing = typing
         self.sheets = sheets
         self.model = model
         self.directory = directory
@@ -314,6 +315,19 @@ class Bot:
                 and (test_text is None or message.get("text") == test_text))
 
     def process_update(self, update):
+        message = update.get("message", {})
+        chat = message.get("chat", {})
+        author = message.get("from", {})
+        user = author.get("id")
+        if (self.typing is not None and chat.get("type") == "private" and type(user) is int
+                and user > 0 and chat.get("id") == user and not author.get("is_bot")
+                and any(message.get(key) for key in ("text", "caption", "voice", "audio", "photo", "document"))
+                and (user == self.owner or user in self.bound_sheets or self.pilot_allowed(user))):
+            with self.typing(user, message.get("message_thread_id")):
+                return self.route_update(update)
+        return self.route_update(update)
+
+    def route_update(self, update):
         update_id = update["update_id"]
         (saved_at,) = self.db.execute("SELECT received FROM receipts WHERE id = ?", (update_id,)).fetchone()
         received = dt.datetime.fromisoformat(saved_at)
@@ -1523,7 +1537,7 @@ def run_worker():
             account = telegram.api("getMe", {})
         logging.info("Telegram @%s: %s", account["username"],
                      "режим без БАЗЫ" if telegram_only else "готов принимать личные сообщения")
-        bot = Bot(telegram, sheets, model, data, int(owner) if owner else None, provisioner)
+        bot = Bot(telegram, sheets, model, data, int(owner) if owner else None, provisioner, typing=telegram.typing)
         bot.bind_telegram_sources(account["id"], os.environ.get("TRACKER_SOURCE_NAMESPACE"))
         if archive := os.environ.get("TRACKER_LEGACY_ORIGINALS_DIR"):
             bot.original_archive = Path(archive)
