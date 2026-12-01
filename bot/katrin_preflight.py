@@ -303,13 +303,9 @@ def run(mode, env):
             if type(identity.get("id")) is not int or identity["id"] <= 0:
                 raise CheckFailed("telegram_identity")
             return identity["id"]
-        telegram = Telegram(tg, env.get("KATRIN_PROBE_TOKEN") or env.get("TELEGRAM_BOT_TOKEN", ""))
+        telegram = Telegram(tg, env.get("KATRIN_PROBE_TOKEN") or env.get("TELEGRAM_BOT_TOKEN", ""),
+                            state_dir=env.get("TRACKER_DATA_DIR"))
         bot_id = section(report, "telegram", check_telegram)
-        if report["telegram"].get("http") == 401 and env.get("KATRIN_PRECHECK_SECONDARY_TOKEN"):
-            telegram = Telegram(tg, env["KATRIN_PRECHECK_SECONDARY_TOKEN"])
-            bot_id = section(report, "telegram_secondary", check_telegram)
-            if bot_id:
-                report["telegram"] = {**report["telegram_secondary"], "source": "secondary"}
         if env.get("KATRIN_PRECHECK_GROUP_ID"):
             report["telegram_group"] = {"status": "blocked"}
             if bot_id:

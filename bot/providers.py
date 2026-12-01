@@ -2,8 +2,11 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 
 import base64
+from hashlib import sha256
 import json
+import logging
 import math
+from pathlib import Path
 import re
 from urllib.parse import quote, urlsplit
 
@@ -17,6 +20,11 @@ class ProviderError(RuntimeError):
         super().__init__(f"{provider}: {status}")
         self.provider = provider
         self.status = status
+
+
+class TelegramAccessRevoked(ProviderError):
+    def __init__(self):
+        super().__init__("Telegram", 401)
 
 
 class TelegramFloodWait(ProviderError):
@@ -46,17 +54,42 @@ def request(session, provider, method, url, *, inspect_forbidden=False, inspect_
 
 
 class Telegram:
-    def __init__(self, session, token):
+    def __init__(self, session, token, *, state_dir=None):
         self.session = session
         self.base = "https://api.telegram.org"
         self.token = token
+        self._revoked = False
+        self._revoked_marker = None
+        if state_dir is not None:
+            fingerprint = sha256(token.encode()).hexdigest()
+            self._revoked_marker = Path(state_dir) / ".telegram-auth" / fingerprint
+
+    def _reject_access(self):
+        self._revoked = True
+        if self._revoked_marker is not None:
+            try:
+                self._revoked_marker.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                self._revoked_marker.touch(mode=0o600, exist_ok=True)
+            except OSError:
+                logging.error("Telegram: unable to persist the access hold")
+        raise TelegramAccessRevoked() from None
+
+    def _request(self, provider, method, url, **kwargs):
+        if self._revoked or (self._revoked_marker is not None and self._revoked_marker.exists()):
+            raise TelegramAccessRevoked()
+        try:
+            return request(self.session, provider, method, url, **kwargs)
+        except ProviderError as error:
+            if error.status == 401:
+                self._reject_access()
+            raise
 
     def api(self, method, body, **kwargs):
         options = {"data": body, **kwargs} if "files" in kwargs else {"json": body}
         chat = body.get("chat_id")
         delivery = method in {"sendMessage", "sendVoice", "sendDocument"} and type(chat) is int and chat > 0
-        response = request(self.session, "Telegram", "POST", f"{self.base}/bot{self.token}/{method}",
-                           timeout=45, inspect_forbidden=delivery, inspect_rate_limit=True, **options)
+        response = self._request("Telegram", "POST", f"{self.base}/bot{self.token}/{method}",
+                                 timeout=45, inspect_forbidden=delivery, inspect_rate_limit=True, **options)
         try:
             result = response.json()
         except ValueError:
@@ -65,6 +98,8 @@ class Telegram:
             raise ProviderError("Telegram", response.status_code)
         if not response.ok or not result.get("ok"):
             status = response.status_code if not response.ok else result.get("error_code", "request rejected")
+            if status == 401:
+                self._reject_access()
             if status == 429:
                 retry = result.get("parameters", {}).get("retry_after")
                 if type(retry) is int and retry > 0:
@@ -82,8 +117,8 @@ class Telegram:
         if known_size and known_size > MAX_MEDIA:
             raise ProviderError("Telegram media", "size")
         path = self.api("getFile", {"file_id": file_id})["file_path"]
-        with request(self.session, "Telegram media", "GET", f"{self.base}/file/bot{self.token}/{path}",
-                     timeout=45, stream=True) as response:
+        with self._request("Telegram media", "GET", f"{self.base}/file/bot{self.token}/{path}",
+                           timeout=45, stream=True) as response:
             data = bytearray()
             for chunk in response.iter_content(65536):
                 data.extend(chunk)

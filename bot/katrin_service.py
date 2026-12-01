@@ -11,12 +11,17 @@ from .pilot_check import BOT_USERNAME
 
 
 # Change the operating mode through a reviewed Rich release.
-START_MODE = "inspect"
+START_MODE = "paused"
 
 
 def main():
     if os.environ.get("RAILWAY_SERVICE_NAME") != "katrin-bot":
         raise SystemExit("Katrin launcher requires the katrin-bot Railway service")
+
+    if START_MODE == "paused":
+        print("Katrin: Telegram diagnostic and polling paused by incident hold", flush=True)
+        Event().wait()
+        return
 
     if START_MODE in {"inspect", "init-registry"}:
         status = katrin_preflight.main([START_MODE])

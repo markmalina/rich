@@ -87,16 +87,18 @@ class KatrinPreflightTest(unittest.TestCase):
                                            "revision_header": False, "schema_version": False})
         self.assertNotIn(self.secret, json.dumps(report))
 
-    def test_secondary_telegram_credential_is_verified_after_401_only(self):
+    def test_telegram_401_never_uses_a_secondary_credential(self):
         self.env["KATRIN_PRECHECK_SECONDARY_TOKEN"] = "secondary-secret"
-        self.telegram.side_effect = [ProviderError("Telegram", 401), {"id": 391}]
+        self.telegram.side_effect = ProviderError("Telegram", 401)
         self.enterContext(patch.object(k, "account", side_effect=k.CheckFailed("unexpected_account")))
         telegram = self.enterContext(patch.object(k, "Telegram"))
         report, ok = k.run("inspect", self.env)
         self.assertFalse(ok)
-        self.assertEqual(report["telegram"]["source"], "secondary")
-        self.assertEqual(report["telegram_secondary"]["status"], "ok")
-        self.assertEqual([call.args[-1] for call in telegram.call_args_list], [self.secret, "secondary-secret"])
+        self.assertEqual(report["telegram"], {"status": "provider_error", "http": 401})
+        self.assertNotIn("telegram_secondary", report)
+        self.assertEqual(telegram.call_args.args[-1], self.secret)
+        telegram.assert_called_once()
+        self.telegram.assert_called_once()
         self.assertNotIn("secondary-secret", json.dumps(report))
 
     def test_group_requires_the_exact_chat_and_self_admin_in_a_private_supergroup(self):
