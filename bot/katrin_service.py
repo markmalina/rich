@@ -1,0 +1,36 @@
+# SPDX-FileCopyrightText: 2026 System Rich contributors
+# SPDX-License-Identifier: AGPL-3.0-only
+
+"""Stable Railway entry point for the Katrin service."""
+
+import os
+from threading import Event
+
+from . import katrin_preflight, main as worker
+from .pilot_check import BOT_USERNAME
+
+
+# Change the operating mode through a reviewed Rich release.
+START_MODE = "inspect"
+
+
+def main():
+    if os.environ.get("RAILWAY_SERVICE_NAME") != "katrin-bot":
+        raise SystemExit("Katrin launcher requires the katrin-bot Railway service")
+
+    if START_MODE == "inspect":
+        katrin_preflight.main(["inspect"])
+        print("Katrin preflight finished; polling disabled", flush=True)
+        Event().wait()
+        return
+
+    if START_MODE != "polling":
+        raise SystemExit("Invalid Katrin start mode")
+    pilot_username = os.environ.get(BOT_USERNAME, "").casefold()
+    if os.environ.get("TRACKER_PILOT") != "1" or pilot_username != "katrinmalinabot":
+        raise SystemExit("Katrin polling requires the Katrin Telegram pilot configuration")
+    worker.main()
+
+
+if __name__ == "__main__":
+    main()

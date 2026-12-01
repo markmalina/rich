@@ -1,0 +1,52 @@
+# SPDX-FileCopyrightText: 2026 System Rich contributors
+# SPDX-License-Identifier: AGPL-3.0-only
+
+import os
+import unittest
+from unittest.mock import patch
+
+from . import katrin_service
+from .pilot_check import BOT_USERNAME
+
+
+SERVICE = {"RAILWAY_SERVICE_NAME": "katrin-bot"}
+PILOT = {**SERVICE, "TRACKER_PILOT": "1", BOT_USERNAME: "KatrinMalinaBot"}
+
+
+class KatrinServiceTests(unittest.TestCase):
+    def setUp(self):
+        self.inspect = self.enterContext(patch.object(katrin_service.katrin_preflight, "main"))
+        self.worker = self.enterContext(patch.object(katrin_service.worker, "main"))
+        event = self.enterContext(patch.object(katrin_service, "Event"))
+        self.wait = event.return_value.wait
+
+    def test_initial_release_runs_inspection_and_stays_idle(self):
+        self.inspect.return_value = 1
+        with patch.dict(os.environ, PILOT, clear=True), patch("builtins.print"):
+            katrin_service.main()
+        self.inspect.assert_called_once_with(["inspect"])
+        self.wait.assert_called_once_with()
+        self.worker.assert_not_called()
+
+    def test_polling_delegates_to_normal_worker(self):
+        with patch.dict(os.environ, PILOT, clear=True), patch.object(katrin_service, "START_MODE", "polling"):
+            katrin_service.main()
+        self.worker.assert_called_once_with()
+        self.inspect.assert_not_called()
+        self.wait.assert_not_called()
+
+    def test_invalid_service_or_polling_identity_cannot_start(self):
+        cases = (
+            ("inspect", {"RAILWAY_SERVICE_NAME": "tracker-bot"}),
+            ("polling", {**PILOT, "RAILWAY_SERVICE_NAME": "tracker-bot"}),
+            ("polling", SERVICE),
+            ("polling", {**PILOT, BOT_USERNAME: "ErexoBot"}),
+            ("unknown", PILOT),
+        )
+        for mode, environment in cases:
+            with self.subTest(mode=mode, keys=tuple(environment)), patch.dict(os.environ, environment, clear=True):
+                with patch.object(katrin_service, "START_MODE", mode), self.assertRaises(SystemExit):
+                    katrin_service.main()
+        self.inspect.assert_not_called()
+        self.worker.assert_not_called()
+        self.wait.assert_not_called()
