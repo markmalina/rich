@@ -15,6 +15,7 @@ LOCAL_RULES = "'Правило'!A7:D50"
 REVISION_HEADER = "Ревизия правил Rich"
 REVISION = re.compile(r"[0-9a-f]{40}")
 REF = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,79}")
+TELEGRAM_PROMPT_FILES = ("diary-prompt.md", "telegram-prompt.md")
 
 
 def rules_url(ref="main"):
@@ -40,9 +41,8 @@ class RichRules:
             raise ProviderError("Rich", "missing revision column")
         revision = self.resolve()
         if self.cached is None or self.cached[0] != revision:
-            shared = self.document(revision, "event-rules.md")
-            adapter = self.document(revision, "telegram-prompt.md")
-            self.cached = revision, f"{shared}\n\n{adapter}"
+            documents = ("event-rules.md", *TELEGRAM_PROMPT_FILES)
+            self.cached = revision, "\n\n".join(self.document(revision, name) for name in documents)
         return revision, self.cached[1], sheets.read(LOCAL_RULES)
 
     def resolve(self):
