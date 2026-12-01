@@ -278,10 +278,11 @@ def run_personal_route(env, mode):
 
     profile = env.get("TRACKER_OWNER_ID", "")
     since = env.get("KATRIN_PERSONAL_START_AT", "")
+    test_text = env.get("KATRIN_PERSONAL_TEST_TEXT") if mode == "closed" else None
     expected = env.get(BOT_USERNAME, "").strip().removeprefix("@").casefold()
     if (expected != MAIN_BOT or env.get(ACTIVE_BOT) != MAIN_BOT
             or not re.fullmatch(r"[1-9][0-9]{0,17}", profile)
-            or not re.fullmatch(r"[1-9][0-9]{9}", since)
+            or not re.fullmatch(r"[1-9][0-9]{9}", since) or (mode == "closed" and not test_text)
             or not all(env.get(key) for key in (KATRIN_TOKEN, "OPENAI_API_KEY", "TRACKER_DATA_DIR"))):
         return "configuration_required"
     try:
@@ -323,7 +324,7 @@ def run_personal_route(env, mode):
                     bot.put("personal_destination", destination)
                     bot.agent_name = "Катрин"
                     logging.info("Katrin personal: %s profile and workbook verified", mode)
-                    bot.run(personal_since=int(since))
+                    bot.run(personal_since=int(since), personal_test_text=test_text)
             except (TelegramAccessRevoked, TelegramPollConflict) as error:
                 hold.touch(mode=0o600, exist_ok=True)
                 return f"http_{error.status}"
