@@ -13,7 +13,7 @@ Rich — система Life Tracking. Она помогает вести учё
 
 - [Установка, проверка и работа с дневником](docs/google-base.md)
 - [Машинная структура Google Таблицы](schemas/google-base-v1.json)
-- [Промпт для повседневной работы с ИИ](tracking/assistant-prompt.md) и [правила учёта](tracking/event-rules.md)
+- [Промпт для повседневной работы с ИИ](tracking/assistant-prompt.md), [правила Дневника](tracking/diary-prompt.md) и [формат событий](tracking/event-rules.md)
 - [eRex (RX) в Telegram](tracking/telegram-pilot.md) — отдельный способ работы с «БАЗОЙ»
 - [Витрины Face](tracking/face.md) — отдельные таблицы для выбранных категорий
 - [Словарь проекта](docs/glossary.md)
