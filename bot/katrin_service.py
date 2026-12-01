@@ -304,15 +304,15 @@ def run_personal_route(env, mode):
             return "held"
         data = root / ("personal-closed" if mode == "closed" else "personal")
         data.mkdir(mode=0o700, exist_ok=True)
-        with requests.Session() as session:
-            session.max_redirects = 0
+        with requests.Session() as session, requests.Session() as telegram_session:
+            telegram_session.max_redirects = 0
             try:
                 sheets = ScriptSheets(session, env["KATRIN_PRECHECK_BRIDGE_URL"], env["KATRIN_PRECHECK_BRIDGE_TOKEN"], target)
                 worker.verify_ledger_schema(sheets)
                 if mode == "live" and not any(
                         row and str(row[0]).startswith(f"tg-{profile}-") for row in sheets.read("'Входящие'!A2:A")):
                     return "owner_history_unconfirmed"
-                telegram = Telegram(session, env[KATRIN_TOKEN], state_dir=root)
+                telegram = Telegram(telegram_session, env[KATRIN_TOKEN], state_dir=root)
                 account = verify_telegram(telegram, MAIN_BOT)
                 model = Model(session, env["OPENAI_API_KEY"], "gpt-5.4-mini", "gpt-transcribe", "ru")
                 bot = worker.Bot(telegram, sheets, model, data, int(profile))
