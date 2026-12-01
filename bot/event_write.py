@@ -61,6 +61,14 @@ class EventWrites:
         if "rules_revision" not in columns:
             self.db.execute("ALTER TABLE event_writes ADD COLUMN rules_revision TEXT")
         self.db.execute("UPDATE event_writes SET queued_at=CAST(strftime('%s','now') AS INTEGER) WHERE queued_at IS NULL")
+        self.db.execute("""
+            CREATE TABLE IF NOT EXISTS diary_write_incidents (
+                user INTEGER NOT NULL, origin TEXT NOT NULL, update_id INTEGER NOT NULL,
+                cause TEXT NOT NULL, state TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
+                opened_at INTEGER NOT NULL, changed_at INTEGER NOT NULL,
+                PRIMARY KEY (user, update_id)
+            )
+        """)
         self.db.commit()
 
     @staticmethod
@@ -95,9 +103,45 @@ class EventWrites:
     def due(self, offset, now):
         return [self.decode(row) for row in self.db.execute("""
             SELECT user, origin, update_id, spreadsheet, rows, fallback, question, sent, rules_revision
-            FROM event_writes WHERE update_id < ? AND next_check <= ? AND origin NOT GLOB 'tgg-*'
+            FROM event_writes AS pending WHERE update_id < ? AND next_check <= ? AND origin NOT GLOB 'tgg-*'
+              AND NOT EXISTS (SELECT 1 FROM diary_write_incidents AS incident
+                              WHERE incident.user = pending.user AND incident.update_id = pending.update_id
+                                AND incident.state = 'needs_review')
             ORDER BY next_check, update_id LIMIT 2
         """, (offset, now)).fetchall()]
+
+    def incident(self, batch):
+        return self.db.execute("""
+            SELECT cause, state, attempts FROM diary_write_incidents WHERE user = ? AND update_id = ?
+        """, (batch.user, batch.update_id)).fetchone()
+
+    def record_failure(self, batch, cause, now, *, can_retry):
+        state = "queued" if can_retry else "needs_review"
+        with self.db:
+            self.db.execute("""
+                INSERT INTO diary_write_incidents (user, origin, update_id, cause, state, opened_at, changed_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT (user, update_id) DO UPDATE SET cause = excluded.cause,
+                    state = CASE WHEN attempts > 0 THEN 'needs_review' ELSE excluded.state END,
+                    changed_at = excluded.changed_at
+            """, (batch.user, batch.origin, batch.update_id, cause, state, now, now))
+            self.db.execute("UPDATE event_writes SET next_check = ? WHERE user = ? AND origin = ?",
+                            (now + 120, batch.user, batch.origin))
+        return self.incident(batch)[1]
+
+    def claim_recovery(self, batch, now):
+        with self.db:
+            return self.db.execute("""
+                UPDATE diary_write_incidents SET attempts = 1, state = 'needs_review', changed_at = ?
+                WHERE user = ? AND update_id = ? AND state = 'queued' AND attempts = 0
+            """, (now, batch.user, batch.update_id)).rowcount == 1
+
+    def record_verified(self, batch, now):
+        with self.db:
+            self.db.execute("""
+                UPDATE diary_write_incidents SET state = 'verified', changed_at = ?
+                WHERE user = ? AND update_id = ?
+            """, (now, batch.user, batch.update_id))
 
     def postpone(self, batch, next_check):
         with self.db:
@@ -108,7 +152,7 @@ class EventWrites:
         with self.db:
             self.db.execute("DELETE FROM event_writes WHERE user = ? AND origin = ?", (user, origin))
 
-    def advance(self, batch, sheets):
+    def advance(self, batch, sheets, *, verify_existing=False):
         if sheets.spreadsheet_id != batch.spreadsheet:
             raise ProviderError("Запись RX", "назначение изменилось")
         lookup = inbox_index(sheets, batch.origin)
@@ -117,7 +161,7 @@ class EventWrites:
         if batch.sent:
             return self.verify(batch, sheets)
         if any(row and row[0] == batch.origin for row in sheets.read(f"'{EVENTS}'!I2:L")):
-            return "existing"
+            return self.verify(batch, sheets) if verify_existing else "existing"
         if batch.rules_revision:
             area = f"'{INBOX}'!I{lookup}"
             stamp = [[batch.rules_revision]]
@@ -134,16 +178,23 @@ class EventWrites:
             )
         if claimed.rowcount != 1:
             return None
+        append_error = None
         try:
             sheets.append(f"'{EVENTS}'!A:O", batch.rows)
         except ProviderError as error:
+            append_error = error
             logging.warning("Ответ на запись RX: %s", error)
+            if verify_existing and error.status in {401, 403, "operation rejected (access denied)"}:
+                raise
             if error.provider == "Google Sheets" and error.status == 429:
                 with self.db:
                     self.db.execute("UPDATE event_writes SET sent = 0 WHERE user = ? AND origin = ?",
                                     (batch.user, batch.origin))
                 return None
-        return self.verify(batch, sheets)
+        result = self.verify(batch, sheets)
+        if verify_existing and not result and append_error is not None:
+            raise append_error
+        return result
 
     @staticmethod
     def verify(batch, sheets):

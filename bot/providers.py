@@ -16,10 +16,22 @@ MAX_MEDIA = 18 * 1024 * 1024
 
 
 class ProviderError(RuntimeError):
-    def __init__(self, provider, status):
+    def __init__(self, provider, status, *, transport=None):
         super().__init__(f"{provider}: {status}")
         self.provider = provider
         self.status = status
+        self.transport = transport
+
+
+class BridgeError(ProviderError):
+    def __init__(self, operation, phase, error):
+        super().__init__("Apps Script", error.status, transport=error.transport)
+        self.operation = operation
+        self.phase = phase
+
+    def __str__(self):
+        cause = self.transport or self.status
+        return f"Apps Script: {self.operation}/{self.phase}: {cause}"
 
 
 class TelegramAccessRevoked(ProviderError):
@@ -49,8 +61,9 @@ def request(session, provider, method, url, *, inspect_forbidden=False, inspect_
 
     try:
         response = session.request(method, url, **kwargs)
-    except requests.RequestException:
-        raise ProviderError(provider, "connection") from None
+    except requests.RequestException as error:
+        # Exception messages may contain a token, a deployment URL or a redirect key.
+        raise ProviderError(provider, "connection", transport=type(error).__name__) from None
     if not response.ok and not (
         inspect_forbidden and response.status_code == 403
     ) and not (inspect_rate_limit and response.status_code == 429):
@@ -187,9 +200,19 @@ class ScriptSheets:
         self.token = token
         self.spreadsheet_id = spreadsheet_id
 
+    def exchange(self, operation, phase, method, url, **kwargs):
+        try:
+            return request(self.session, "Apps Script", method, url, timeout=30, allow_redirects=False, **kwargs)
+        except ProviderError as error:
+            raise BridgeError(operation, phase, error) from None
+
+    @staticmethod
+    def rejected(operation, phase, status):
+        return BridgeError(operation, phase, ProviderError("Apps Script", status))
+
     def call(self, operation, area, rows=None):
-        response = request(
-            self.session, "Apps Script", "POST", self.url, timeout=30, allow_redirects=False,
+        response = self.exchange(
+            operation, "request", "POST", self.url,
             json={"operation": operation, "range": area, "rows": rows, "token": self.token,
                   "spreadsheet_id": self.spreadsheet_id},
         )
@@ -198,16 +221,20 @@ class ScriptSheets:
             target = urlsplit(location)
             if (target.scheme != "https" or target.netloc != "script.googleusercontent.com"
                     or target.path != "/macros/echo"):
-                raise ProviderError("Apps Script", "unexpected redirect")
-            response = request(self.session, "Apps Script", "GET", location, timeout=30, allow_redirects=False)
+                raise self.rejected(operation, "redirect", "unexpected redirect")
+            response = self.exchange(operation, "redirect", "GET", location)
         if response.status_code != 200:
-            raise ProviderError("Apps Script", "unexpected response status")
+            raise self.rejected(operation, "response", response.status_code)
         try:
             result = response.json()
         except ValueError:
-            raise ProviderError("Apps Script", "invalid response") from None
+            raise self.rejected(operation, "response", "invalid response") from None
         if not isinstance(result, dict) or "error" in result:
-            raise ProviderError("Apps Script", "operation rejected")
+            codes = {"denied": "access denied", "request failed": "execution failed",
+                     "unsupported operation": "unsupported operation", "bad request": "bad request"}
+            code = result.get("error") if isinstance(result, dict) else None
+            status = codes.get(code, "unspecified") if isinstance(code, str) else "unspecified"
+            raise self.rejected(operation, "response", f"operation rejected ({status})")
         return result
 
     def read(self, area):

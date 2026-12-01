@@ -144,6 +144,7 @@ class Bot:
         self.original_archive = original_archive
         self.provisioner = provisioner
         self.agent_name = "eRex"
+        self.diary_recovery = False
         self.groups = None
         self.quiet_groups = None
         self.coaching = None
@@ -943,6 +944,17 @@ class Bot:
         details = [f"{row[2]} · {row[4]} {row[5]}" if row[3] in MONEY_ACTIONS else row[2] for row in rows]
         return "\n".join(["Записал в «БАЗУ».", *dict.fromkeys(details)])[:3800]
 
+    @staticmethod
+    def diary_confirmation(rows, *, recovered=False):
+        header = "Проверила запись после сбоя. " if recovered else ""
+        details = []
+        for date, clock, summary, action, quantity, unit, duration, intensity, _, weight, _, _, resource, account, party in rows:
+            description = dict.fromkeys(filter(None, (summary, action, resource)))
+            metrics = [f"{quantity} {unit}".strip() if quantity != "" else "", f"{duration} мин" if duration else "",
+                       f"интенсивность {intensity}" if intensity else "", f"вес {weight}" if weight else ""]
+            details.append(" · ".join(filter(None, (f"{date} {clock[:5]}", *description, *metrics, account, party))))
+        return "\n".join([header + "Записала в Дневник.", *details])[:3800]
+
     def correct_quantity(self, update_id, message, origin, text):
         chat = message["chat"]["id"]
         question = self.get("question")
@@ -969,19 +981,44 @@ class Bot:
             self.reply(update_id, chat, str(error), question)
 
     def verify_event(self, batch, sheets):
+        error = None
         try:
-            return self.event_writes.advance(batch, sheets)
-        except ProviderError as error:
-            logging.warning("Проверка записи RX: %s", error)
-            return None
+            if self.diary_recovery:
+                result = self.event_writes.advance(batch, sheets, verify_existing=True)
+            else:
+                result = self.event_writes.advance(batch, sheets)
+        except ProviderError as failure:
+            logging.warning("Проверка записи RX: %s", failure)
+            error = failure
+            result = None
+        if self.diary_recovery and result is None:
+            cause = str(error) if error else "event rows unconfirmed"
+            state = self.event_writes.record_failure(batch, cause, int(time.time()),
+                                                     can_retry=error is None or retryable(error))
+            logging.warning("Дневник: запись ожидает проверки, статус=%s, причина=%s", state, cause)
+        return result
 
     def answer_event(self, batch):
+        incident = self.event_writes.incident(batch) if self.diary_recovery else None
+        if incident and incident[1] == "needs_review":
+            self.reply(batch.update_id, batch.user, "Сохранила сообщение. Запись в Дневник пока не подтверждена. "
+                       "Зафиксировала сбой для проверки.", batch.question)
+            return
         result = self.verify_event(batch, self.sheets)
         text = EVENT_UNCONFIRMED
         if result == "verified":
-            text = self.event_confirmation(batch.rows)
+            if self.diary_recovery:
+                self.event_writes.record_verified(batch, int(time.time()))
+                text = self.diary_confirmation(batch.rows, recovered=bool(incident))
+            else:
+                text = self.event_confirmation(batch.rows)
         elif result == "existing":
             text = EVENT_EXISTS
+        elif self.diary_recovery:
+            cause, state, _ = self.event_writes.incident(batch)
+            context = " Связь с Google-таблицей прервалась." if cause.startswith("Apps Script:") else ""
+            status = " Повторю проверку автоматически." if state == "queued" else " Зафиксировала сбой для проверки."
+            text = "Сохранила сообщение. Запись в Дневник пока не подтверждена." + context + status
         self.reply(batch.update_id, batch.user, text, batch.question, settled_origin=batch.origin if result else None)
 
     def reconcile_events(self, offset):
@@ -1001,12 +1038,23 @@ class Bot:
                 continue
             if sheets is None:
                 continue
-            result = self.verify_event(batch, sheets)
+            incident = self.event_writes.incident(batch) if self.diary_recovery else None
+            if incident and incident[1] == "queued" and not self.event_writes.claim_recovery(batch, now):
+                continue
+            result = "verified" if incident and incident[1] == "verified" else self.verify_event(batch, sheets)
             if not result:
                 continue
             text = self.event_confirmation(batch.rows) if result == "verified" else EVENT_EXISTS
+            if self.diary_recovery and result == "verified":
+                self.event_writes.record_verified(batch, now)
+                text = self.diary_confirmation(batch.rows, recovered=True)
             try:
                 self.telegram.message(batch.user, text)
+            except TelegramAccessRevoked:
+                if self.diary_recovery:
+                    raise
+                logging.warning("Подтверждение записи RX: Telegram отклонил авторизацию")
+                continue
             except ProviderError as error:
                 if not isinstance(error, RecipientUnavailable) or error.chat_id != batch.user:
                     logging.warning("Подтверждение записи RX: %s", error)

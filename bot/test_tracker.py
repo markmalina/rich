@@ -185,6 +185,75 @@ class FakeGoogle:
 
 
 class ReplayTest(unittest.TestCase):
+    def test_katrin_logs_failed_event_and_confirms_exact_rows_after_reopening(self):
+        google, telegram = FakeGoogle(), Mock()
+        model, message = self.set_up_transfer(google)
+        read = google.read
+        with tempfile.TemporaryDirectory(dir=".") as directory:
+            bot = Bot(telegram, google, model, Path(directory), 7)
+            bot.diary_recovery = True
+
+            def unavailable(area):
+                if area == "'События'!I2:L":
+                    raise ProviderError("Apps Script", "connection")
+                return read(area)
+
+            try:
+                with patch.object(google, "read", side_effect=unavailable), patch("bot.main.time.time", return_value=100):
+                    bot.handle(50, message, NOW)
+                batch = bot.event_writes.find(7, 50)
+                self.assertEqual(bot.event_writes.incident(batch), ("Apps Script: connection", "queued", 0))
+                self.assertFalse(google.events)
+                self.assertIn("Запись в Дневник пока не подтверждена", telegram.message.call_args.args[1])
+            finally:
+                bot.db.close()
+            recovered = Bot(telegram, google, model, Path(directory), 7)
+            recovered.diary_recovery = True
+            try:
+                with patch("bot.main.time.time", return_value=220):
+                    recovered.reconcile_events(51)
+                    recovered.reconcile_events(51)
+                self.assertEqual(recovered.event_writes.incident(batch), ("Apps Script: connection", "verified", 1))
+                self.assertIsNone(recovered.event_writes.find(7, 50))
+            finally:
+                recovered.db.close()
+        self.assertEqual(len(google.inbox), 1)
+        self.assertEqual(google.events, batch.rows)
+        self.assertEqual(telegram.message.call_count, 2)
+        self.assertIn("Проверила запись после сбоя. Записала в Дневник.", telegram.message.call_args.args[1])
+        model.plan.assert_called_once()
+
+    def test_katrin_stops_after_a_failed_retry_or_access_denial(self):
+        for status, expected_attempts in (("connection", 1), (403, 0)):
+            with self.subTest(status=status), tempfile.TemporaryDirectory(dir=".") as directory:
+                google, telegram = FakeGoogle(), Mock()
+                model, message = self.set_up_transfer(google)
+                bot = Bot(telegram, google, model, Path(directory), 7)
+                bot.diary_recovery = True
+                read = google.read
+
+                def unavailable(area):
+                    if area == "'События'!I2:L":
+                        raise ProviderError("Apps Script", status)
+                    return read(area)
+
+                try:
+                    with patch.object(google, "read", side_effect=unavailable) as probe:
+                        with patch("bot.main.time.time", return_value=100):
+                            bot.handle(50, message, NOW)
+                        with patch("bot.main.time.time", return_value=220):
+                            bot.reconcile_events(51)
+                        with patch("bot.main.time.time", return_value=1000):
+                            bot.reconcile_events(51)
+                    batch = bot.event_writes.find(7, 50)
+                    self.assertEqual(bot.event_writes.incident(batch), (f"Apps Script: {status}", "needs_review", expected_attempts))
+                    self.assertEqual(sum(call.args == ("'События'!I2:L",) for call in probe.call_args_list),
+                                     1 + expected_attempts)
+                    telegram.message.assert_called_once()
+                    self.assertFalse(google.events)
+                finally:
+                    bot.db.close()
+
     def test_model_outage_keeps_the_input_and_does_not_block_the_next_message(self):
         google, telegram, model = FakeGoogle(), Mock(), Mock()
         model.plan.side_effect = [ProviderError("OpenAI", 429), {

@@ -323,6 +323,7 @@ def run_personal_route(env, mode):
                         return "destination_mismatch"
                     bot.put("personal_destination", destination)
                     bot.agent_name = "Катрин"
+                    bot.diary_recovery = True
                     logging.info("Katrin personal: %s profile and workbook verified", mode)
                     bot.run(personal_since=int(since), personal_test_text=test_text)
             except (TelegramAccessRevoked, TelegramPollConflict) as error:
