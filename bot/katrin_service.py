@@ -10,11 +10,13 @@ import logging
 import os
 from pathlib import Path
 import re
+import sqlite3
 from threading import Event
 from time import sleep
 
 from . import katrin_preflight, main as worker
 from .diary_review import DiaryAudits, DiaryReviewer
+from .live_progress import ProgressCard
 from .onboarding import OAUTH_KEYS
 from .pilot_check import BOT_USERNAME, GOOGLE_EMAIL, KATRIN_TOKEN, KATRIN_USERNAMES, verify_telegram
 from .providers import Model, ProviderError, ScriptSheets, Telegram, TelegramAccessRevoked, TelegramPollConflict
@@ -275,11 +277,57 @@ def run_polling_route(env):
     return "stopped"
 
 
+def saved_startup_cards(database, owner, target, since, test_text):
+    """Use only previously bound, acknowledged and still queued personal messages."""
+    if not database.is_file():
+        return None, []
+    try:
+        with closing(sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+            state = {key: json.loads(value) for key, value in db.execute(
+                "SELECT key, value FROM state WHERE key IN ('personal_destination', 'telegram_source_identity')")}
+            identity = state.get("telegram_source_identity")
+            if (state.get("personal_destination") != [owner, target] or not isinstance(identity, dict)
+                    or identity.get("mode") != "bot" or type(identity.get("bot")) is not int or identity["bot"] <= 0):
+                return None, []
+            rows = db.execute("""
+                SELECT p.update_id, p.thread_id, p.source_id, p.message_id, i.payload, d.payload
+                FROM live_progress p
+                LEFT JOIN personal_intake i ON i.id=p.update_id
+                LEFT JOIN deferred_inbox d ON d.update_id=p.update_id AND d.user=p.chat_id AND d.needs_review=0
+                LEFT JOIN diary_audits a ON a.update_id=p.update_id
+                WHERE p.chat_id=? AND p.finished=0 AND p.source_id>0 AND p.message_id>0
+                    AND (i.id IS NOT NULL OR d.update_id IS NOT NULL)
+                    AND (a.phase IS NULL OR a.phase IN ('ready','awaiting'))
+                ORDER BY p.update_id
+            """, (owner,)).fetchall()
+        cards = []
+        for update_id, thread, source, message_id, pending, deferred in rows:
+            if type(message_id) is not int or message_id <= 0:
+                continue
+            if pending is not None:
+                update = json.loads(pending)
+                if update.get("update_id") != update_id:
+                    continue
+                message = update.get("message", {})
+                if message.get("message_thread_id") != thread:
+                    continue
+            else:
+                message = json.loads(deferred)
+            if (worker.accepts_personal_message(owner, message, since, test_text)
+                    and type(message.get("message_id")) is int and message["message_id"] == source):
+                cards.append((update_id, owner, thread, source, message_id))
+        return identity["bot"], cards
+    except (sqlite3.Error, ValueError, TypeError, AttributeError):
+        logging.warning("Katrin personal: saved startup cards unavailable")
+        return None, []
+
+
 class StartupWorkbook:
     """Retry only the specific read-only preflight call; never replay the worker."""
 
-    def __init__(self, sheets):
+    def __init__(self, sheets, notice):
         self.sheets = sheets
+        self.notice = notice
 
     def read(self, area):
         for attempt in (1, 2):
@@ -289,6 +337,7 @@ class StartupWorkbook:
                 logging.warning("Katrin personal startup: workbook read %s, attempt %s: %s", area, attempt, error)
                 if attempt == 2 or not worker.retryable(error):
                     raise
+                self.notice("Связь с БАЗОЙ прервалась. Сообщение в очереди, повторю проверку.")
                 sleep(max(20, getattr(error, "retry_after", 0)))
 
 
@@ -327,19 +376,45 @@ def run_personal_route(env, mode):
         with requests.Session() as session, requests.Session() as telegram_session:
             telegram_session.max_redirects = 0
             phase = "startup"
+            progress = None
+            cards = []
+
+            def notice(text):
+                for card in cards:
+                    if not card.edit_startup_notice(telegram_session, text):
+                        break
+
             try:
                 sheets = ScriptSheets(session, env["KATRIN_PRECHECK_BRIDGE_URL"], env["KATRIN_PRECHECK_BRIDGE_TOKEN"], target)
-                startup = StartupWorkbook(sheets)
-                worker.verify_ledger_schema(startup)
-                read_manifest_range(startup, LOCAL_RULES)
-                if mode == "live" and not any(
-                        row and str(row[0]).startswith(f"tg-{profile}-") for row in startup.read("'Входящие'!A2:A")):
-                    return "owner_history_unconfirmed"
                 telegram = Telegram(telegram_session, env[KATRIN_TOKEN], state_dir=root)
-                account = verify_telegram(telegram, MAIN_BOT)
+                database = data / "bot.sqlite"
+                saved_bot, pending = saved_startup_cards(database, int(profile), target, int(since), test_text)
+                account = None
+                if pending:
+                    account = verify_telegram(telegram, MAIN_BOT)
+                    if account["id"] != saved_bot:
+                        return "destination_mismatch"
+                    progress = worker.LiveProgress(database, telegram)
+                    cards = [ProgressCard(progress, *row) for row in pending]
+                    notice("Перезапустилась. Сообщение в очереди, проверяю доступ к БАЗЕ.")
+                try:
+                    startup = StartupWorkbook(sheets, notice)
+                    worker.verify_ledger_schema(startup)
+                    read_manifest_range(startup, LOCAL_RULES)
+                    if mode == "live" and not any(
+                            row and str(row[0]).startswith(f"tg-{profile}-") for row in startup.read("'Входящие'!A2:A")):
+                        notice("Не удалось подтвердить привязку БАЗЫ. Сообщение сохранено, обработка приостановлена.")
+                        return "owner_history_unconfirmed"
+                except (TelegramAccessRevoked, TelegramPollConflict):
+                    raise
+                except ProviderError:
+                    notice("Связь с БАЗОЙ не подтверждена. Сообщение сохранено, обработка приостановлена.")
+                    raise
+                if account is None:
+                    account = verify_telegram(telegram, MAIN_BOT)
                 model = Model(session, env["OPENAI_API_KEY"], "gpt-5.4-mini", "gpt-transcribe", "ru")
                 bot = worker.Bot(telegram, sheets, model, data, int(profile), typing=telegram.typing,
-                                 live_progress=worker.LiveProgress(data / "bot.sqlite", telegram))
+                                 live_progress=progress or worker.LiveProgress(database, telegram))
                 with closing(bot.db):
                     review_model = Model(session, env["OPENAI_API_KEY"], "gpt-5.4-nano", "gpt-transcribe", "ru")
                     review_prompt = (worker.ROOT / "tracking" / "diary-review-prompt.md").read_text(encoding="utf-8")

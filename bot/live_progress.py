@@ -16,6 +16,16 @@ from .providers import ProviderError, TelegramAccessRevoked, TelegramFloodWait, 
 ACCEPTED = "Принято, разбираю твоё сообщение…"
 FINISHED = "Всё, разобралась."
 PAUSED = "Обработка приостановлена."
+REVIEW_NOTE = "Замечание к черновику"
+PAUSE_REASONS = {
+    "review_rejected": "Проверяющая модель не подтвердила черновик.",
+    "invalid_response": "Ответ модели не прошёл проверку формата.",
+    "unavailable": "Сервис временно недоступен.",
+    "rate_limit": "Сервис временно ограничил число запросов.",
+    "access": "Сервис не подтвердил доступ.",
+    "no_plan": "Модель не смогла составить план по сообщению.",
+    "review_failed": "Не удалось подтвердить результат проверки.",
+}
 # Telegram can already have displayed the ACK while its response body is in
 # transit. Give that non-idempotent receipt more time than a periodic edit.
 ACK_TIMEOUT = (2.5, 10)
@@ -230,6 +240,7 @@ class ProgressCard:
         self.message_id = message_id
         self.closed = False
         self._stages = deque(maxlen=5)
+        self._last_review_note = ""
         self._stage_since = time.monotonic()
         self.retry_at = None
         self._lock = Lock()
@@ -253,6 +264,9 @@ class ProgressCard:
             return
         label = label.strip()[:160]
         with self._lock:
+            if label == REVIEW_NOTE and detail:
+                # This callback receives the public issue text, never raw model feedback.
+                self._last_review_note = detail.strip()[:500]
             if self._stages and self._stages[-1][0] == label:
                 self._stages.pop()
             else:
@@ -278,7 +292,7 @@ class ProgressCard:
             parts.append(label)
         return "\n\n".join(parts)
 
-    def _edit(self, session, text, *, wait=False):
+    def _edit(self, session, text, *, wait=False, terminal=False):
         if self._route_error is not None:
             raise self._route_error
         if self._failures >= 2:
@@ -290,7 +304,7 @@ class ProgressCard:
             self._held_since = None
             self._retry_text = None
             logging.info("Telegram progress: edit route recovered")
-        if self._retry_text is not None and text not in {FINISHED, PAUSED}:
+        if self._retry_text is not None and not terminal:
             text = self._retry_text
         if not self.message_id or text == self._last_text:
             return
@@ -340,11 +354,20 @@ class ProgressCard:
             self._retry_text = None
             self.progress._last_verified_edit = time.monotonic()
             self._verified_edits += 1
-            if self._verified_edits == 1 or self._failures or text in {FINISHED, PAUSED}:
+            if self._verified_edits == 1 or self._failures or terminal:
                 logging.info("Telegram progress: edit confirmed, receipt=%s, edits=%s, terminal=%s",
                              "unchanged" if result is True else "message_match", self._verified_edits,
-                             text in {FINISHED, PAUSED})
+                             terminal)
             self._failures = 0
+
+    def edit_startup_notice(self, session, text):
+        # A newer startup state supersedes an unconfirmed edit. Never recreate
+        # an acknowledgement or start a polling/refresh worker in preflight.
+        self._retry_text = None
+        self._edit(session, text, wait=True)
+        # One transport outage must not delay the required preflight by a
+        # network timeout for every item in a large backlog.
+        return self._failures != 1 and self._held_since is None
 
     def refresh_waiting(self, session):
         if self.closed:
@@ -398,14 +421,29 @@ class ProgressCard:
                     # Even a fast review/revision has one visible snapshot
                     # before the card is replaced by its final sentence.
                     self._edit(session, self._snapshot(), wait=True)
-                self._edit(session, text, wait=True)
+                self._edit(session, text, wait=True, terminal=True)
                 if self._failures == 1:
-                    self._edit(session, text, wait=True)
+                    self._edit(session, text, wait=True, terminal=True)
         if text == FINISHED:
             self._mark_finished()
 
     def finish(self):
         self._close(FINISHED)
 
-    def pause(self):
-        self._close(PAUSED)
+    def pause(self, reason=None, *, stage=None, final=False):
+        if self.closed:
+            return
+        with self._lock:
+            stage = stage or next((label for label, _ in reversed(self._stages) if label != REVIEW_NOTE), "")
+            note = self._last_review_note
+        lines = [PAUSED]
+        if stage:
+            lines.append(f"Этап — {stage.rstrip('.…')}.")
+        if reason in PAUSE_REASONS:
+            lines.append(PAUSE_REASONS[reason])
+        if note:
+            lines.append(f"Последнее замечание. {note}")
+        self._close("\n".join(lines))
+        if final:
+            # A replay of this update must keep its final failure explanation.
+            self._mark_finished()
