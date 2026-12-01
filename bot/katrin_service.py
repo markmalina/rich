@@ -13,7 +13,7 @@ from .providers import ProviderError, Telegram
 
 
 # Change the operating mode through a reviewed Rich release.
-START_MODE = "paused"
+START_MODE = "test-binding"
 IDENTITY_CLAIM = ".katrin-identity-20261201-confirmed-username"
 
 
@@ -59,12 +59,49 @@ def check_identity_once(env):
         return "identity_mismatch"
     return "verified"
 
+
+def check_test_binding(env):
+    import requests
+
+    production = env.get("KATRIN_PRECHECK_WORKBOOK_ID")
+    if not production:
+        return "production_anchor_missing"
+    try:
+        katrin_preflight.checked_id(production)
+        bound = worker.bound_base_ids(env.get("KATRIN_PRECHECK_BOUND_BASES", "{}"), None, production)
+        users = worker.pilot_user_ids(env.get("TRACKER_PILOT_USERS", "[]"))
+    except (ValueError, katrin_preflight.CheckFailed):
+        return "invalid_test_binding"
+    selected = bound.keys() & users
+    if not selected:
+        return "test_binding_missing"
+    if len(selected) != 1:
+        return "test_binding_ambiguous"
+    user, = selected
+    with requests.Session() as session:
+        try:
+            result = katrin_preflight.inspect_bridge(session, env, bound[user])
+        except KeyError:
+            return "bridge_configuration_required"
+        except katrin_preflight.CheckFailed:
+            return "test_workbook_invalid"
+        except ProviderError as error:
+            status = error.status
+            return f"http_{status}" if type(status) is int and 400 <= status < 600 else "bridge_unavailable"
+    return "verified" if result["status"] == "ok" else "test_workbook_schema"
+
 def main():
     if os.environ.get("RAILWAY_SERVICE_NAME") != "katrin-bot":
         raise SystemExit("Katrin launcher requires the katrin-bot Railway service")
 
     if START_MODE == "paused":
         print("Katrin: Telegram diagnostic and polling paused by incident hold", flush=True)
+        Event().wait()
+        return
+
+    if START_MODE == "test-binding":
+        status = check_test_binding(os.environ)
+        print(f"Katrin test binding: {status}; polling disabled", flush=True)
         Event().wait()
         return
 
