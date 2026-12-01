@@ -2,11 +2,14 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 
 import os
+import sys
+from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from . import katrin_service
 from .pilot_check import BOT_USERNAME, KATRIN_TOKEN
+from .providers import ProviderError
 
 
 SERVICE = {"RAILWAY_SERVICE_NAME": "katrin-bot"}
@@ -15,18 +18,47 @@ PILOT = {**SERVICE, "TRACKER_PILOT": "1", BOT_USERNAME: "KatrinMalinaBot"}
 
 class KatrinServiceTests(unittest.TestCase):
     def setUp(self):
+        self.enterContext(patch.dict(sys.modules, requests=MagicMock()))
         self.inspect = self.enterContext(patch.object(katrin_service.katrin_preflight, "main"))
         self.worker = self.enterContext(patch.object(katrin_service.worker, "main"))
         event = self.enterContext(patch.object(katrin_service, "Event"))
         self.wait = event.return_value.wait
 
     def test_incident_hold_skips_inspection_and_polling(self):
-        with patch.dict(os.environ, {**PILOT, KATRIN_TOKEN: "synthetic-token"}, clear=True), patch("builtins.print"):
+        with patch.dict(os.environ, {**PILOT, KATRIN_TOKEN: "synthetic-token"}, clear=True), \
+                patch("builtins.print"), patch.object(katrin_service, "START_MODE", "paused"):
             katrin_service.main()
             self.assertNotIn("TELEGRAM_BOT_TOKEN", os.environ)
         self.inspect.assert_not_called()
         self.worker.assert_not_called()
         self.wait.assert_called_once_with()
+
+    def test_identity_runs_one_get_me_and_stays_idle_across_restarts(self):
+        with TemporaryDirectory() as directory:
+            env = {**PILOT, KATRIN_TOKEN: "synthetic-token", "TRACKER_DATA_DIR": directory}
+            telegram = self.enterContext(patch.object(katrin_service, "Telegram")).return_value
+            telegram.api.return_value = {"id": 391, "is_bot": True, "username": "KatrinMalinaBot"}
+            with patch.dict(os.environ, env, clear=True), patch("builtins.print") as output:
+                katrin_service.main()
+                output.assert_called_once_with("Katrin identity: verified; polling disabled", flush=True)
+                output.reset_mock()
+                katrin_service.main()
+                output.assert_called_once_with("Katrin identity: already_claimed; polling disabled", flush=True)
+            telegram.api.assert_called_once_with("getMe", {})
+            self.assertEqual(self.wait.call_count, 2)
+            self.worker.assert_not_called()
+            self.inspect.assert_not_called()
+
+    def test_identity_never_falls_back_after_refusal(self):
+        with TemporaryDirectory() as directory:
+            env = {**PILOT, KATRIN_TOKEN: "synthetic-token", "KATRIN_PROBE_TOKEN": "former-token",
+                   "TRACKER_DATA_DIR": directory}
+            telegram = self.enterContext(patch.object(katrin_service, "Telegram"))
+            telegram.return_value.api.side_effect = ProviderError("Telegram", 401)
+            self.assertEqual(katrin_service.check_identity_once(env), "http_401")
+            self.assertEqual(katrin_service.check_identity_once(env), "already_claimed")
+            telegram.return_value.api.assert_called_once_with("getMe", {})
+            self.assertEqual(telegram.call_args.args[1], "synthetic-token")
 
     def test_inspection_stays_idle_after_the_check(self):
         self.inspect.return_value = 1
