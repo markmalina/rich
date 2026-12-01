@@ -6,7 +6,7 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import Mock, patch
 
-from .diary_review import DiaryAudits, DiaryReviewer
+from .diary_review import DiaryAudits, DiaryReviewer, UNCONFIRMED_REVIEW
 from .main import Bot
 from .providers import ProviderError, TelegramFloodWait
 from .test_tracker import FakeGoogle, NOW
@@ -105,6 +105,8 @@ class QuestionRouteTest(unittest.TestCase):
         def critic(rules, payload, schema):
             self.check(rules, payload, schema)
             if payload["unconfirmed_answer"]:
+                self.assertEqual(rules, UNCONFIRMED_REVIEW)
+                self.assertNotIn("query_evidence", payload)
                 return {"verdict": "accept", "feedback": "", "reply": ""}
             return {"verdict": "revise", "feedback": "Подтверди критерий.", "reply": ""}
 
