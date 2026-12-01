@@ -60,7 +60,8 @@ class RecipientUnavailable(ProviderError):
         self.chat_id = chat_id
 
 
-def request(session, provider, method, url, *, inspect_forbidden=False, inspect_rate_limit=False, **kwargs):
+def request(session, provider, method, url, *, inspect_forbidden=False, inspect_rate_limit=False,
+            inspect_bad_request=False, **kwargs):
     import requests
 
     try:
@@ -70,7 +71,7 @@ def request(session, provider, method, url, *, inspect_forbidden=False, inspect_
         raise ProviderError(provider, "connection", transport=type(error).__name__) from None
     if not response.ok and not (
         inspect_forbidden and response.status_code == 403
-    ) and not (inspect_rate_limit and response.status_code == 429):
+    ) and not (inspect_rate_limit and response.status_code == 429) and not (inspect_bad_request and response.status_code == 400):
         raise ProviderError(provider, response.status_code)
     return response
 
@@ -81,6 +82,7 @@ class Telegram:
         self.base = "https://api.telegram.org"
         self.token = token
         self._revoked = False
+        self._poll_conflict = False
         self._revoked_marker = None
         self._typing = local()
         self._typing_resume_at = 0.0
@@ -101,6 +103,8 @@ class Telegram:
     def _request(self, provider, method, url, *, session=None, **kwargs):
         if self._revoked or (self._revoked_marker is not None and self._revoked_marker.exists()):
             raise TelegramAccessRevoked()
+        if self._poll_conflict:
+            raise TelegramPollConflict()
         try:
             return request(self.session if session is None else session, provider, method, url, **kwargs)
         except ProviderError as error:
@@ -108,19 +112,39 @@ class Telegram:
                 self._reject_access()
             raise
 
-    def api(self, method, body, *, session=None, **kwargs):
-        options = {"data": body, **kwargs} if "files" in kwargs else {"json": body}
+    @contextmanager
+    def before_reply(self, chat_id, callback, thread_id=None):
+        previous = getattr(self._typing, "reply", None)
+        self._typing.reply = (chat_id, callback, thread_id)
+        try:
+            yield
+        finally:
+            self._typing.reply = previous
+
+    def api(self, method, body, *, session=None, timeout=None, progress_message=False, **kwargs):
         chat = body.get("chat_id")
-        active = getattr(self._typing, "current", None)
-        if active and active[0] == chat and method.startswith("send") and method != "sendChatAction":
-            active[1]()
+        if method.startswith("send") and method != "sendChatAction" and not progress_message:
+            active = getattr(self._typing, "current", None)
+            if active and active[0] == chat:
+                active[1]()
+            reply = getattr(self._typing, "reply", None)
+            if reply and reply[0] == chat:
+                reply[1]()
+                if reply[2] is not None and "message_thread_id" not in body:
+                    body = {**body, "message_thread_id": reply[2]}
+        options = {"data": body, **kwargs} if "files" in kwargs else {"json": body}
+        if timeout is None:
+            timeout = 1.5 if method == "sendChatAction" else 45
         delivery = method in {"sendMessage", "sendVoice", "sendDocument"} and type(chat) is int and chat > 0
+        progress_edit = progress_message and method == "editMessageText"
         try:
             response = self._request("Telegram", "POST", f"{self.base}/bot{self.token}/{method}",
-                                     session=session, timeout=1.5 if method == "sendChatAction" else 45,
-                                     inspect_forbidden=delivery, inspect_rate_limit=True, **options)
+                                     session=session, timeout=timeout,
+                                     inspect_forbidden=delivery, inspect_rate_limit=True,
+                                     inspect_bad_request=progress_edit, **options)
         except ProviderError as error:
-            if method == "getUpdates" and error.status == 409:
+            if (method == "getUpdates" or progress_message) and error.status == 409:
+                self._poll_conflict = True
                 raise TelegramPollConflict() from None
             raise
         try:
@@ -131,9 +155,14 @@ class Telegram:
             raise ProviderError("Telegram", response.status_code)
         if not response.ok or not result.get("ok"):
             status = response.status_code if not response.ok else result.get("error_code", "request rejected")
+            description = result.get("description")
+            if (progress_edit and status == 400 and isinstance(description, str)
+                    and description.partition(": specified new message content")[0] == "Bad Request: message is not modified"):
+                return True
             if status == 401:
                 self._reject_access()
-            if method == "getUpdates" and status == 409:
+            if (method == "getUpdates" or progress_message) and status == 409:
+                self._poll_conflict = True
                 raise TelegramPollConflict()
             if status == 429:
                 retry = result.get("parameters", {}).get("retry_after")

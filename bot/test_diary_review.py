@@ -3,10 +3,11 @@
 
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
-from .diary_review import DiaryAudits, DiaryReviewer
+from .diary_review import DiaryAudits, DiaryReviewer, public_quantity_issue
 from .main import Bot, MEDIA_RECEIVED
 from .providers import ProviderError
 from .test_tracker import FakeGoogle, NOW, event
@@ -64,6 +65,21 @@ class DiaryReviewTest(unittest.TestCase):
         self.assertEqual(self.model.plan.call_args.args[1]["review_feedback"], "В исходнике 15 отжиманий.")
         self.assertEqual([row[4] for row in self.sheets.events], [15])
         self.assertEqual(self.telegram.message.call_args.args, (7, reply))
+
+    def test_quantity_note_requires_matching_visible_and_source_numbers_for_one_quantity(self):
+        batch = SimpleNamespace(rows=[["", "", "", "Отжимание", 10, "повт."]])
+        issue = {"draft_quantity": 10, "source_quantity": 15}
+        self.assertIn("число 10, в твоём сообщении — 15.", public_quantity_issue(
+            issue, {"transcript": "Сделал 15 отжиманий."}, batch))
+        for text, candidate in [
+                ("Сделал 15 отжиманий.", {**issue, "draft_quantity": 13}),
+                ("Сделал 15 отжиманий.", {**issue, "source_quantity": 14}),
+                ("Сделал 15 отжиманий.", {**issue, "source_quantity": "текст проверки"}),
+                ("Сделал 15 отжиманий в 3 подхода.", issue),
+                ("Делал отжимания 15 минут.", issue),
+                ("Делал отжимания.", issue)]:
+            with self.subTest(text=text, candidate=candidate):
+                self.assertEqual(public_quantity_issue(candidate, {"text": text}, batch), "")
 
     def test_repeated_rejections_preserve_only_source_and_notify_developer(self):
         self.model.plan.return_value = self.plan(10)
