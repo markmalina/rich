@@ -217,14 +217,20 @@ class Telegram:
     def media(self, file_id, known_size):
         if known_size and known_size > MAX_MEDIA:
             raise ProviderError("Telegram media", "size")
-        path = self.api("getFile", {"file_id": file_id})["file_path"]
-        with self._request("Telegram media", "GET", f"{self.base}/file/bot{self.token}/{path}",
-                           timeout=45, stream=True) as response:
-            data = bytearray()
-            for chunk in response.iter_content(65536):
-                data.extend(chunk)
-                if len(data) > MAX_MEDIA:
-                    raise ProviderError("Telegram media", "size")
+        result = self.api("getFile", {"file_id": file_id})
+        path = result.get("file_path") if isinstance(result, dict) else None
+        if not isinstance(path, str) or not path:
+            raise ProviderError("Telegram media", "file unavailable")
+        try:
+            with self._request("Telegram media", "GET", f"{self.base}/file/bot{self.token}/{path}",
+                               timeout=45, stream=True) as response:
+                data = bytearray()
+                for chunk in response.iter_content(65536):
+                    data.extend(chunk)
+                    if len(data) > MAX_MEDIA:
+                        raise ProviderError("Telegram media", "size")
+        except OSError:
+            raise ProviderError("Telegram media", "connection") from None
         return bytes(data)
 
 
