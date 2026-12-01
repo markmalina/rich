@@ -318,7 +318,8 @@ def run_personal_route(env, mode):
                 telegram = Telegram(telegram_session, env[KATRIN_TOKEN], state_dir=root)
                 account = verify_telegram(telegram, MAIN_BOT)
                 model = Model(session, env["OPENAI_API_KEY"], "gpt-5.4-mini", "gpt-transcribe", "ru")
-                bot = worker.Bot(telegram, sheets, model, data, int(profile), typing=telegram.typing)
+                bot = worker.Bot(telegram, sheets, model, data, int(profile), typing=telegram.typing,
+                                 live_progress=worker.LiveProgress(data / "bot.sqlite", telegram))
                 with closing(bot.db):
                     review_model = Model(session, env["OPENAI_API_KEY"], "gpt-5.4-nano", "gpt-transcribe", "ru")
                     review_prompt = (worker.ROOT / "tracking" / "diary-review-prompt.md").read_text(encoding="utf-8")
