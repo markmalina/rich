@@ -56,10 +56,12 @@ LEDGER_REQUIRED = ("TRACKER_SPREADSHEET_ID",)
 LEDGER_UNAVAILABLE = "Запись в «БАЗУ» пока недоступна. Пришли сообщение заново после её подключения."
 EVENT_UNCONFIRMED = "Входящее сохранено. Запись в «События» ещё проверяю."
 DIARY_REVIEW_ATTEMPTS = 3
+PRIVATE_INBOX_ATTEMPTS = 3
 EVENT_EXISTS = "С этим входящим уже связаны записи в «БАЗЕ»."
 MODEL_UNAVAILABLE = "Входящее сохранено. ИИ сейчас недоступен. Для ручной записи ответь на исходное сообщение командой /record."
 MODEL_LIMIT = "Входящее сохранено. Дневной лимит ИИ исчерпан. Для ручной записи ответь на исходное сообщение командой /record."
 INBOX_WAIT = "Сообщение ожидает сверки с Google. Бот продолжит с исходного сообщения."
+MEDIA_RECEIVED = "Получила вложение. Проверю, что из него можно прочитать и записать."
 OWNER_VOICE_PROBE_CAPTION = "Tracker #3 · контроль голоса"
 ORIGINAL_REF = re.compile(r"tg-([0-9]+)-[0-9]+\.(ogg|jpg|png|webp)")
 GROUP_ORIGINAL_REF = re.compile(r"tgg-[0-9]+-[0-9]+\.ogg")
@@ -122,6 +124,17 @@ def ogg_audio_header(data):
     return data[26] > 0 and data.startswith((b"OpusHead", b"\x01vorbis"), packet_start)
 
 
+def image_file_matches(data, suffix):
+    match suffix:
+        case ".jpg":
+            return data.startswith(b"\xff\xd8\xff")
+        case ".png":
+            return data.startswith(b"\x89PNG\r\n\x1a\n")
+        case ".webp":
+            return data.startswith(b"RIFF") and data[8:12] == b"WEBP"
+    return True
+
+
 def attachment(message):
     for key in ("voice", "audio", "document"):
         if media := message.get(key):
@@ -132,6 +145,10 @@ def attachment(message):
         return photos[-1], "image/jpeg", ".jpg"
     if image := message.get("document"):
         mime = media_mime(image)
+        if mime in {"", "application/octet-stream"}:
+            suffix = Path(image.get("file_name") or "").suffix.casefold()
+            mime = {".jpg": "image/jpeg", ".jpeg": "image/jpeg",
+                    ".png": "image/png", ".webp": "image/webp"}.get(suffix)
         if mime in IMAGE_TYPES:
             return image, mime, IMAGE_TYPES[mime]
     return None, None, None
@@ -372,35 +389,124 @@ class Bot:
         user = message.get("from", {}).get("id")
         if type(user) is not int or user <= 0 or message["chat"].get("id") != user:
             return
+        tracked = self.diary_audits is not None and user == self.owner
+        has_media = self.private_media_kind(message) != "text"
+        if tracked and has_media:
+            self.acknowledge_private(update_id, user, MEDIA_RECEIVED)
         waiting = self.inbox_writes.waiting(user)
         if not waiting or message.get("text") in {"/status", "/pilot_health"}:
             try:
                 self.dispatch(update_id, message, received)
-                return
             except InboxPending:
                 pass
+            except (TelegramAccessRevoked, TelegramPollConflict, TelegramFloodWait, RecipientUnavailable):
+                raise
+            except (OSError, ProviderError) as error:
+                if not tracked:
+                    raise
+                if self.diary_audits.get(update_id) is not None:
+                    # An audited delivery already has its own recovery state.
+                    raise
+                if not (isinstance(error, OSError) or retryable(error)):
+                    self.inbox_writes.defer(update_id, user, message, received)
+                    self.unanswered_private(update_id, message, self.private_failure_stage(error))
+                    self.inbox_writes.park(update_id)
+                    return
+            else:
+                if tracked:
+                    self.check_private_outcome(update_id, message)
+                return
         self.inbox_writes.defer(update_id, user, message, received)
-        if not waiting:
+        if tracked:
+            self.acknowledge_private(update_id, user, INBOX_WAIT)
+        elif not waiting:
             try:
                 self.telegram.message(user, INBOX_WAIT)
             except ProviderError:
                 logging.warning("Входящие RX: уведомление об ожидании не доставлено")
 
+    @staticmethod
+    def private_media_kind(message):
+        return next((kind for kind in ("photo", "document", "voice", "audio", "video", "animation", "sticker")
+                     if message.get(kind)), "text")
+
+    def acknowledge_private(self, update_id, user, text):
+        if not self.inbox_writes.claim_acknowledgement(update_id):
+            return
+        try:
+            self.telegram.message(user, text)
+        except (TelegramAccessRevoked, TelegramPollConflict, RecipientUnavailable):
+            raise
+        except TelegramFloodWait:
+            # Telegram explicitly rejected the send, so its replay is safe.
+            self.inbox_writes.forget_acknowledgement(update_id)
+        except ProviderError as error:
+            # Without a receipt the send may have happened. The final reply is
+            # independent of this acknowledgement.
+            logging.warning("Входящие Катрин: квитанция приёма не подтверждена, статус=%s", error.status)
+
+    def check_private_outcome(self, update_id, message):
+        text = message.get("text") or ""
+        if (text in {"/status", "/start", "/originals", "/original"} or text.startswith("/original ")
+                or text.strip().casefold() == "/record"):
+            return  # These commands send their own operational responses.
+        response = self.get("response") or {}
+        confirmed = response.get("update") == update_id and response.get("sent")
+        if self.diary_audits.get(update_id) is None and not confirmed:
+            stage = "ответ на вложение" if self.private_media_kind(message) != "text" else "ответ на сообщение"
+            self.unanswered_private(update_id, message, stage)
+
+    @staticmethod
+    def private_failure_stage(error):
+        if isinstance(error, OSError) or error.provider == "Telegram media":
+            return "получение вложения"
+        if error.provider in {"Google Sheets", "Apps Script", "Входящие RX"}:
+            return "чтение или запись БАЗЫ"
+        return "подготовка ответа"
+
+    def unanswered_private(self, update_id, message, stage):
+        chat = message["chat"]["id"]
+        origin = self.source_id(chat, message["message_id"])
+        try:
+            saved = inbox_index(self.sheets, origin) is not None
+        except ProviderError:
+            saved = False
+        guidance = ""
+        if self.diary_reviewer is not None:
+            try:
+                guidance = self.diary_reviewer.advise_missing_reply(self.private_media_kind(message), saved, stage)
+            except ProviderError as error:
+                logging.warning("Входящие Катрин: проверка отсутствующего ответа недоступна, статус=%s", error.status)
+        if self.diary_audits.get(update_id) is None:
+            self.fail_diary_audit(update_id, {"chat": chat, "origin": origin, "unanswered": True,
+                                            "source_saved": saved}, stage, guidance)
+
     def reconcile_inbox(self, offset):
         now = int(time.time())
         for update_id, user, received, payload in self.inbox_writes.due(offset, now):
             self.inbox_writes.postpone(update_id, now + 120)
+            message = json.loads(payload)
+            tracked = self.diary_audits is not None and user == self.owner
             try:
                 needs_pilot_setup = self.free_start and user != self.owner and self.pilot_allowed(user)
                 if not needs_pilot_setup and self.registered_sheet(user) is None:
-                    continue
-                self.dispatch(update_id, json.loads(payload), dt.datetime.fromisoformat(received), recovering=True)
-            except InboxPending:
-                continue
-            except ProviderError as error:
-                if not isinstance(error, RecipientUnavailable) or error.chat_id != user:
+                    raise InboxPending()
+                self.dispatch(update_id, message, dt.datetime.fromisoformat(received), recovering=True)
+            except (TelegramAccessRevoked, TelegramPollConflict, TelegramFloodWait):
+                raise
+            except (OSError, ProviderError) as error:
+                if isinstance(error, RecipientUnavailable) and error.chat_id == user:
+                    self.inbox_writes.finish(update_id)
+                elif isinstance(error, OSError) and not tracked:
+                    raise
+                elif tracked and self.inbox_writes.recovery_exhausted(update_id, PRIVATE_INBOX_ATTEMPTS):
+                    self.unanswered_private(update_id, message, self.private_failure_stage(error))
+                    self.inbox_writes.park(update_id)
+                elif not isinstance(error, InboxPending):
                     logging.warning("Входящие RX: обработка отложена")
-                    continue
+                continue
+            if tracked:
+                self.check_private_outcome(update_id, message)
             self.inbox_writes.finish(update_id)
 
     def pilot_allowed(self, user):
@@ -725,6 +831,9 @@ class Bot:
             payload = self.telegram.media(media["file_id"], media.get("file_size"))
             if suffix == ".ogg" and generic_ogg_file(media) and not ogg_audio_header(payload):
                 raise ProviderError("Telegram media", "invalid ogg")
+            if (media.get("file_name") and media_mime(media) in {"", "application/octet-stream"}
+                    and not image_file_matches(payload, suffix)):
+                raise ProviderError("Telegram media", "invalid image")
             if expected_digest and sha256(payload).hexdigest() != expected_digest:
                 raise ProviderError("Telegram media", "digest mismatch")
             fd, name = tempfile.mkstemp(dir=directory, prefix=".attachment-")
@@ -873,7 +982,8 @@ class Bot:
 
         origin = self.source_id(chat, message["message_id"])
         media, mime, suffix = attachment(message)
-        source = "Telegram · голосовое" if mime == "audio/ogg" else "Telegram · фото" if mime else "Telegram · текст"
+        source = ("Telegram · голосовое" if mime == "audio/ogg" else "Telegram · фото" if mime else
+                  "Telegram · вложение" if self.private_media_kind(message) != "text" else "Telegram · текст")
         file_ref = f"{origin}{suffix}" if media else ""
         idx = self.capture(origin, received, source, text, file_ref)
         if self.diary_audits is not None and (audit := self.diary_audits.get(update_id)):
@@ -893,7 +1003,10 @@ class Bot:
         if cached and cached["update"] == update_id:
             if confirmed := cached.get("settled_origin"):
                 self.event_writes.finish(chat, confirmed)
-            self.telegram.message(chat, cached["text"])
+            if not (self.diary_audits is not None and cached.get("sent")):
+                self.telegram.message(chat, cached["text"])
+                if self.diary_audits is not None:
+                    self.put("response", {**cached, "sent": True})
             return
         if cached and cached["update"] != update_id:
             self.put("response", None)
@@ -919,11 +1032,19 @@ class Bot:
             try:
                 original = self.save_receipt_file(origin, suffix, media)
             except ProviderError as error:
-                if error.status not in {"invalid ogg", "size", 400, 404}:
+                if error.status not in {"invalid ogg", "invalid image", "file unavailable", "size", 400, 404}:
                     raise
-                self.sheets.update(f"'{INBOX}'!E{idx}", [[""]])
+                try:
+                    self.sheets.update(f"'{INBOX}'!E{idx}", [[""]])
+                except ProviderError as update_error:
+                    if self.diary_audits is None:
+                        raise
+                    # Some bridge versions cannot clear E. A status about the
+                    # unread file remains true and must still reach the sender.
+                    logging.warning("Входящие Катрин: ссылка на недоступный файл осталась в БАЗЕ, статус=%s",
+                                    update_error.status)
                 reason = ("Пришли запись в формате OGG с аудио Opus или Vorbis." if error.status == "invalid ogg"
-                          else "Входящее принято. Пришли вложение повторно, размером до 18 МиБ.")
+                          else "Получила вложение, но не смогла открыть файл. Пришли его ещё раз, размером до 18 МиБ.")
                 self.reply(update_id, chat, reason, self.get("question"))
                 return
         if mime == "audio/ogg":
@@ -985,7 +1106,10 @@ class Bot:
             candidate = self.review_diary_plan(update_id, job, image, idx)
         except ProviderError as error:
             if self.diary_reviewer is not None or job.get("question_base"):
-                self.fail_diary_audit(update_id, job, "проверка плана", str(error))
+                if not job.get("question_base") and self.diary_audits is not None:
+                    self.unanswered_private(update_id, message, "проверка плана")
+                else:
+                    self.fail_diary_audit(update_id, job, "проверка плана", str(error))
                 return
             if self.rules is not None and retryable(error):
                 raise InboxPending() from None
@@ -1041,7 +1165,7 @@ class Bot:
                 if self.allow_model():
                     break
                 result, feedback = self.diary_reviewer.review(
-                    payload, plan, decision, batch, result, job["actions"], job["rules"],
+                    payload, plan, decision, batch, result, job["actions"], job["rules"], image=image,
                 )
                 if feedback:
                     continue
@@ -1185,7 +1309,14 @@ class Bot:
         if self.allow_model():
             raise ProviderError("OpenAI", "delivery review unavailable")
         receipt = job["receipt"]
-        feedback = self.diary_reviewer.delivery(job, actual, receipt)
+        image = None
+        if job["image"]:
+            suffix, mime = job["image"]
+            try:
+                image = ((self.directory / (job["input_origin"] + suffix)).read_bytes(), mime)
+            except OSError:
+                raise ProviderError("Дневник", "исходное вложение недоступно") from None
+        feedback = self.diary_reviewer.delivery(job, actual, receipt, image=image)
         expected_rows = (job["batch"] or {}).get("rows", [])
         if row_fingerprints(actual) != row_fingerprints(expected_rows):
             feedback += " Прочитанные строки отличаются от одобренных."
@@ -1205,13 +1336,6 @@ class Bot:
             self.diary_audits.save(update_id, "ready", revised)
             self.deliver_diary_reply(update_id, revised)
             return
-        image = None
-        if job["image"]:
-            suffix, mime = job["image"]
-            try:
-                image = ((self.directory / (job["input_origin"] + suffix)).read_bytes(), mime)
-            except OSError:
-                raise ProviderError("Дневник", "исходное вложение недоступно") from None
         candidate = self.review_diary_plan(update_id, job, image, feedback=feedback.strip())
         if candidate["origin"] != job["origin"]:
             raise ProviderError("Дневник", "изменилась привязка исходника")
@@ -1243,6 +1367,8 @@ class Bot:
         info = {"stage": stage, "reason": reason, "chat": job["chat"], "origin": job["origin"]}
         if job.get("question_base"):
             info["question_base"] = job["question_base"]
+        if job.get("unanswered"):
+            info.update(unanswered=True, source_saved=job["source_saved"])
         self.diary_audits.save(update_id, "alert", info)
         self.deliver_diary_alert(update_id, info)
 
@@ -1254,6 +1380,11 @@ class Bot:
         if job.get("question_base"):
             text = (f"Не смогла подтвердить ответ по твоей БАЗЕ. Этап: {job['stage']}. "
                     f"Нужна проверка разработчика. Номер обращения: {update_id}.")
+        if job.get("unanswered"):
+            source = "Исходник есть в БАЗЕ." if job["source_saved"] else "Сохранение исходника в БАЗЕ пока не подтверждено."
+            text = (f"Получила сообщение. Не смогла подтвердить обработку. {source} {job['reason']}\n"
+                    f"Марк, нужна проверка разработчика. Этап: {job['stage']}. "
+                    f"Исходник: {job['origin']}. Номер обращения: {update_id}.")
         try:
             self.telegram.message(self.owner, text)
         except TelegramFloodWait:
@@ -1460,6 +1591,8 @@ class Bot:
         if settled_origin is not None:
             self.event_writes.finish(chat, settled_origin)
         self.telegram.message(chat, text)
+        if self.diary_audits is not None and chat == self.owner:
+            self.put("response", {"update": update, "text": text, "settled_origin": settled_origin, "sent": True})
 
 
 def main():
