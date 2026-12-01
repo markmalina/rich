@@ -89,6 +89,7 @@
     "tracking/telegram-pilot.md": "CC-BY-SA-4.0",
     "tracking/telegram-prompt.md": "CC-BY-SA-4.0",
     "tracking/test_bootstrap.py": "AGPL-3.0-only",
+    "tracking/test_rules_migration.py": "AGPL-3.0-only",
     "tracking/sheets-bridge.gs": "AGPL-3.0-only",
     "tracking/test_sheets_bridge.cjs": "AGPL-3.0-only",
     "tracking/test_face_sync.cjs": "AGPL-3.0-only",
