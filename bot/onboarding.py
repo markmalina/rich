@@ -29,6 +29,15 @@ FACE_ROUTE = re.compile(
 FACE_GID = re.compile(r"[?#&]gid=([0-9]{1,10})(?:[&#]|$)")
 
 
+def runtime_registry_id(env, bot_id):
+    target = env["TRACKER_PILOT_REGISTRY_ID"]
+    if target == "@katrin-volume":
+        from .katrin_preflight import read_registry
+
+        return read_registry(env.get("TRACKER_DATA_DIR"), bot_id, env["TRACKER_PILOT_GOOGLE_EMAIL"])
+    return target
+
+
 def verified_google_accounts(raw):
     accounts = json.loads(raw)
     if not isinstance(accounts, dict):

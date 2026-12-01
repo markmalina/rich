@@ -24,7 +24,7 @@ from .ledger import (
     ledger_rows, revised_quantity, sheets_timestamp, summarize_query, value_at,
 )
 from .manual import HELP as MANUAL_HELP, RECORD_COMMAND, parse_manual
-from .onboarding import FILE_ID, OAUTH_KEYS, PilotProvisioner, oauth_session, verified_google_accounts
+from .onboarding import FILE_ID, OAUTH_KEYS, PilotProvisioner, oauth_session, runtime_registry_id, verified_google_accounts
 from .operations import Operations
 from .pilot import Pilot
 from .pilot_check import (
@@ -1040,7 +1040,7 @@ def main():
                           os.environ.get("TRACKER_TRANSCRIBE_LANGUAGE"))
         if pilot:
             provisioner = PilotProvisioner(oauth_session(*(os.environ[name] for name in OAUTH_KEYS)),
-                                           os.environ["TRACKER_PILOT_REGISTRY_ID"],
+                                           runtime_registry_id(os.environ, account["id"]),
                                            label="Катрин" if account["username"].casefold() == "katrinmalinabot" else "RX")
             provisioner.verify_registry(os.environ[GOOGLE_EMAIL])
         if owner and not telegram_only:
