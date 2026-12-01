@@ -3,16 +3,33 @@
 
 """Private diary review and the durable state of the delivery audit."""
 
+from decimal import Decimal
 import json
+import re
 
 from .ledger import strict_object, value_at
 from .providers import ProviderError
 
 
+PUBLIC_REVIEW_ISSUES = {
+    "quantity": "Перепроверю число и единицу измерения по твоему сообщению.",
+    "time": "Перепроверю дату и время события.",
+    "action": "Уточню, какое действие нужно записать.",
+    "missing_fact": "Сверю, все ли факты из сообщения попали в черновик.",
+    "source": "Перепроверю, на каких записях основан ответ.",
+    "manifest": "Сопоставлю пункт Манифеста с подтверждённым поступком.",
+    "scope": "Уточню период и полноту выбранных записей.",
+    "wording": "Уточню формулировку ответа.",
+    "status": "Уточню, что уже сохранено и что ещё ожидает подтверждения.",
+}
+
 REVIEW_SCHEMA = strict_object({
     "verdict": {"type": "string", "enum": ["accept", "revise"]},
     "reply": {"type": "string"},
     "feedback": {"type": "string"},
+    "issue": {"type": "string", "enum": ["none", *PUBLIC_REVIEW_ISSUES]},
+    "draft_quantity": {"type": ["number", "null"]},
+    "source_quantity": {"type": ["number", "null"]},
 })
 
 
@@ -25,6 +42,42 @@ MISSING_REPLY_GUIDANCE = {
     "describe_attachment": "Можешь написать, что в файле и что нужно учесть.",
     "contact_developer": "",
 }
+
+
+def public_quantity_issue(candidate, request, batch):
+    if batch is None or len(batch.rows) != 1:
+        return ""
+    row = batch.rows[0]
+    draft, source = candidate.get("draft_quantity"), candidate.get("source_quantity")
+    if (type(draft) not in (int, float) or type(source) not in (int, float)
+            or draft != row[4] or draft == source):
+        return ""
+    text = " ".join(filter(None, (request.get("text"), request.get("transcript"))))
+    # A date, range, or multiple numbers may refer to other fields. Leave the
+    # explanation at category level unless one literal and its unit identify it.
+    numbers = list(re.finditer(r"[+−-]?[0-9]+(?:[.,][0-9]+)?", text))
+    if len(numbers) != 1:
+        return ""
+    match = numbers[0]
+    literal = match.group().replace("−", "-").replace(",", ".")
+    if (len(literal) > 16 or Decimal(literal) != Decimal(str(source))
+            or (match.start() and text[match.start() - 1].isalnum())):
+        return ""
+    following = re.match(r"\s*([^\W\d_]+)", text[match.end():].casefold())
+    if not following:
+        return ""
+    unit = str(row[5]).casefold().rstrip(".")
+    allowed = {unit}
+    if unit in {"повт", "раз", "шт"}:
+        action = row[3].casefold()
+        allowed.add(action)
+        if action.endswith("ние"):
+            allowed.update((action[:-2] + "ия", action[:-2] + "ий"))
+        if unit in {"раз", "повт"}:
+            allowed.update(("раз", "раза", "повтор", "повтора", "повторов"))
+    if following[1] not in allowed:
+        return ""
+    return f"В черновике число {row[4]}, в твоём сообщении — {match.group()}. Сверю количество."
 
 
 class DiaryReviewer:
@@ -47,7 +100,7 @@ class DiaryReviewer:
             })
         return details
 
-    def review(self, request, plan, decision, batch, draft, actions, rules="", *, query_evidence=None, image=None):
+    def review(self, request, plan, decision, batch, draft, actions, rules="", *, query_evidence=None, image=None, on_revision=None):
         previous = request.get("previous_question")
         continuation = ({"text": previous["text"], "question": previous["question"]}
                         if previous and plan["continues"] else None)
@@ -63,7 +116,7 @@ class DiaryReviewer:
             })
             if checked["verdict"] == "accept":
                 return draft, ""
-            return "", self.feedback(checked)
+            return "", self.feedback(checked, on_revision, "source")
         candidate = self.check(rules, {
             **source, "phase": "before_write", "decision": decision, "proposed_reply": draft,
             "planned_rows": self.describe(batch.rows, actions, batch.fallback) if batch else [],
@@ -71,7 +124,8 @@ class DiaryReviewer:
         reply = candidate["reply"].strip()
         if candidate["verdict"] == "accept" and 0 < len(reply) <= 3600:
             return reply, ""
-        return "", self.feedback(candidate)
+        return "", self.feedback(candidate, on_revision, "action" if decision == "record" else "wording",
+                                 request=request, batch=batch)
 
     def delivery(self, job, actual, receipt, *, image=None):
         request = job["request"]
@@ -121,7 +175,11 @@ class DiaryReviewer:
         return answer
 
     @staticmethod
-    def feedback(candidate):
+    def feedback(candidate, on_revision=None, fallback="wording", *, request=None, batch=None):
+        if on_revision is not None:
+            code = candidate.get("issue", fallback)
+            quantity = public_quantity_issue(candidate, request, batch) if code == "quantity" and request else ""
+            on_revision(quantity or PUBLIC_REVIEW_ISSUES.get(code, PUBLIC_REVIEW_ISSUES[fallback]))
         return candidate["feedback"][:1000] or "Сверь все факты с исходным сообщением и уточни черновик."
 
 

@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 
 import datetime as dt
+from contextlib import contextmanager, nullcontext
 from dataclasses import asdict, replace
 from hashlib import sha256
 import json
@@ -24,6 +25,7 @@ from .event_write import EVENTS, INBOX, EventWrite, EventWrites, inbox_index, ro
 from .group_face import GroupFace
 from .group_telegram import UPDATE_TYPES, GroupTelegram
 from .inbox_write import InboxPending, InboxWrites
+from .live_progress import LiveProgress
 from .ledger import (
     Clarification, INBOX_HEADERS, MONEY_ACTIONS, MOSCOW, PLAN_SCHEMA, TELEGRAM_EVENT, action_catalog,
     ledger_rows, revised_quantity, sheets_timestamp, summarize_query, value_at,
@@ -156,9 +158,11 @@ def attachment(message):
 
 class Bot:
     def __init__(self, telegram, sheets, model, directory, owner, provisioner=None, event_writes=None,
-                 inbox_writes=None, *, source_bot_id=None, original_archive=None, typing=None):
+                 inbox_writes=None, *, source_bot_id=None, original_archive=None, typing=None, live_progress=None):
         self.telegram = telegram
         self.typing = typing
+        self.live_progress = live_progress
+        self._active_progress = None
         self.sheets = sheets
         self.model = model
         self.directory = directory
@@ -249,6 +253,14 @@ class Bot:
                                 [(update["update_id"], stamp) for update in updates])
 
     def run(self, *, personal_since=None, personal_test_text=None):
+        if personal_since is not None and self.live_progress is not None:
+            from .personal_intake import PersonalIntake
+
+            with PersonalIntake(self, personal_since, personal_test_text, retryable) as intake:
+                return self._run_updates(personal_since, personal_test_text, intake)
+        return self._run_updates(personal_since, personal_test_text, None)
+
+    def _run_updates(self, personal_since, personal_test_text, intake):
         first_poll = True
         retry_used = False
         update_types = ["message"] + (UPDATE_TYPES if self.groups is not None else [])
@@ -258,6 +270,8 @@ class Bot:
             update_types.append("callback_query")
         while True:
             try:
+                if intake is not None and intake.failure is not None:
+                    raise intake.failure
                 if self.groups is not None:
                     self.groups.sync_group_faces()
                 if self.coaching is not None:
@@ -272,7 +286,10 @@ class Bot:
                 self.reconcile_events(offset)
                 if self.diary_audits is not None:
                     for update_id, phase, job in self.diary_audits.pending(offset):
-                        self.resume_diary_audit(update_id, phase, job)
+                        context = (self.resume_progress(update_id, job.get("chat")) if phase in {"ready", "repair"}
+                                   else nullcontext())
+                        with context:
+                            self.resume_diary_audit(update_id, phase, job)
                 if self.quiet_groups is not None:
                     self.quiet_groups.process(offset)
                 if self.operations is not None:
@@ -280,15 +297,21 @@ class Bot:
                         self.operations.check_alerts(dt.datetime.now(MOSCOW))
                     except (OSError, sqlite3.Error) as error:
                         logging.warning("Проверка состояния RX: %s", type(error).__name__)
-                updates = self.telegram.api("getUpdates", {
+                updates = intake.take(self.db) if intake is not None else self.telegram.api("getUpdates", {
                     "offset": offset, "timeout": 25, "allowed_updates": update_types,
                 })
                 if self.operations is not None:
                     self.operations.last_poll = dt.datetime.now(MOSCOW)
-                if first_poll:
+                if first_poll and intake is None:
                     logging.info("Telegram API: опрос обновлений подтверждён")
                     first_poll = False
-                self.receive(updates)
+                if intake is None:
+                    self.receive(updates)
+                    if self.live_progress is not None and len(updates) > 1:
+                        for update in updates:
+                            if personal_since is None or self.accepts_personal_update(
+                                    update, personal_since, personal_test_text):
+                                self.begin_progress(update)
                 for update in updates:
                     update_id = update["update_id"]
                     try:
@@ -304,12 +327,17 @@ class Bot:
                             raise
                         logging.warning("Telegram: адресат больше не принимает личные ответы")
                     with self.db:
-                        self.db.execute("INSERT OR REPLACE INTO state VALUES ('offset', ?)", (str(update_id + 1),))
+                        if intake is None:
+                            self.db.execute("INSERT OR REPLACE INTO state VALUES ('offset', ?)", (str(update_id + 1),))
+                        else:
+                            intake.complete(self.db, update_id)
                         self.db.execute("DELETE FROM receipts WHERE id = ?", (update_id,))
                 retry_used = False
             except (TelegramAccessRevoked, TelegramPollConflict):
                 raise
             except ProviderError as error:
+                if intake is not None and intake.failure is not None:
+                    raise intake.failure
                 logging.warning("%s", error)
                 if personal_since is not None:
                     if retry_used or not retryable(error):
@@ -327,22 +355,68 @@ class Bot:
         chat = message.get("chat", {})
         author = message.get("from", {})
         sent = message.get("date")
-        return (chat.get("type") == "private" and chat.get("id") == self.owner
-                and author.get("id") == self.owner and type(sent) is int and sent >= since
-                and (test_text is None or message.get("text") == test_text))
+        return (chat.get("type") == "private" and type(chat.get("id")) is int and chat["id"] == self.owner
+                and type(author.get("id")) is int and author["id"] == self.owner and not author.get("is_bot")
+                and type(sent) is int and sent >= since and (test_text is None or message.get("text") == test_text))
 
-    def process_update(self, update):
+    def feedback_chat(self, update):
         message = update.get("message", {})
         chat = message.get("chat", {})
         author = message.get("from", {})
         user = author.get("id")
-        if (self.typing is not None and chat.get("type") == "private" and type(user) is int
+        if (chat.get("type") == "private" and type(user) is int
                 and user > 0 and chat.get("id") == user and not author.get("is_bot")
-                and any(message.get(key) for key in ("text", "caption", "voice", "audio", "photo", "document"))
+                and any(message.get(key) for key in ("text", "caption", "voice", "audio", "photo", "document",
+                                                      "video", "video_note", "sticker", "animation"))
                 and (user == self.owner or user in self.bound_sheets or self.pilot_allowed(user))):
-            with self.typing(user, message.get("message_thread_id")):
+            return user
+        return None
+
+    def begin_progress(self, update):
+        if self.live_progress is not None and (chat := self.feedback_chat(update)) is not None:
+            message = update["message"]
+            self.live_progress.ack(update["update_id"], chat, message.get("message_thread_id"),
+                                   source_id=message.get("message_id"))
+
+    def process_update(self, update):
+        chat = self.feedback_chat(update)
+        if chat is None:
+            return self.route_update(update)
+        message = update["message"]
+        thread = message.get("message_thread_id")
+        with self.show_progress(update["update_id"], chat, thread, message.get("message_id")):
+            with self.typing(chat, thread) if self.typing is not None else nullcontext():
                 return self.route_update(update)
-        return self.route_update(update)
+
+    @contextmanager
+    def show_progress(self, update_id, chat, thread, source_id):
+        if self.live_progress is None:
+            yield
+            return
+        with self.live_progress.open(update_id, chat, thread, source_id=source_id) as card:
+            self._active_progress = (update_id, chat, card)
+            try:
+                with self.telegram.before_reply(chat, card.finish, thread):
+                    yield
+            finally:
+                self._active_progress = None
+
+    def resume_progress(self, update_id, chat):
+        if self.live_progress is not None:
+            binding = self.live_progress.pending(chat, update_id)
+            if binding is not None:
+                return self.show_progress(update_id, chat, *binding)
+        return nullcontext()
+
+    def progress_stage(self, update_id, chat, label, detail=""):
+        active = self._active_progress
+        if active and active[:2] == (update_id, chat):
+            active[2].stage(label, detail)
+
+    def pause_progress(self, update_id, chat):
+        active = self._active_progress
+        if active and active[:2] == (update_id, chat):
+            active[2].pause()
 
     def route_update(self, update):
         update_id = update["update_id"]
@@ -392,7 +466,10 @@ class Bot:
         tracked = self.diary_audits is not None and user == self.owner
         has_media = self.private_media_kind(message) != "text"
         if tracked and has_media:
-            self.acknowledge_private(update_id, user, MEDIA_RECEIVED)
+            if self._active_progress is None:
+                self.acknowledge_private(update_id, user, MEDIA_RECEIVED)
+            else:
+                self.progress_stage(update_id, user, "Получила вложение…")
         waiting = self.inbox_writes.waiting(user)
         if not waiting or message.get("text") in {"/status", "/pilot_health"}:
             try:
@@ -417,7 +494,9 @@ class Bot:
                     self.check_private_outcome(update_id, message)
                 return
         self.inbox_writes.defer(update_id, user, message, received)
-        if tracked:
+        if self._active_progress is not None:
+            self.pause_progress(update_id, user)
+        elif tracked:
             self.acknowledge_private(update_id, user, INBOX_WAIT)
         elif not waiting:
             try:
@@ -491,7 +570,8 @@ class Bot:
                 needs_pilot_setup = self.free_start and user != self.owner and self.pilot_allowed(user)
                 if not needs_pilot_setup and self.registered_sheet(user) is None:
                     raise InboxPending()
-                self.dispatch(update_id, message, dt.datetime.fromisoformat(received), recovering=True)
+                with self.resume_progress(update_id, user):
+                    self.dispatch(update_id, message, dt.datetime.fromisoformat(received), recovering=True)
             except (TelegramAccessRevoked, TelegramPollConflict, TelegramFloodWait):
                 raise
             except (OSError, ProviderError) as error:
@@ -599,6 +679,7 @@ class Bot:
         participant.rules = self.bound_rules
         participant.agent_name = self.agent_name
         participant.ai_quota = self.ai_quota
+        participant._active_progress = self._active_progress
         try:
             participant.handle(update_id, {key: value for key, value in message.items() if key != "caption"}, received)
         finally:
@@ -640,6 +721,7 @@ class Bot:
             participant.db.close()
 
     def configure_participant_questions(self, participant):
+        participant._active_progress = self._active_progress
         participant.question_reviewer = self.question_reviewer or self.diary_reviewer
         if participant.question_reviewer is not None:
             participant.diary_audits = self.diary_audits
@@ -961,6 +1043,7 @@ class Bot:
             self.telegram.message(chat, status)
             return
         if self.sheets is None:
+            self.pause_progress(update_id, chat)
             if text == "/start":
                 self.telegram.message(chat, f"Привет, я {self.agent_name}. Telegram подключён. Запись в «БАЗУ» пока недоступна.")
             else:
@@ -1020,12 +1103,15 @@ class Bot:
             self.manual_record(update_id, message, origin, received, text)
             return
         if message.get("document") and not media:
+            self.pause_progress(update_id, chat)
             self.reply(update_id, chat, "Пришли голосовое OGG или изображение JPG, PNG, WebP.", self.get("question"))
             return
         if not media and not text:
+            self.pause_progress(update_id, chat)
             self.reply(update_id, chat, "Поддерживаются текст, голосовые и фото или файлы JPG, PNG и WEBP.")
             return
 
+        self.progress_stage(update_id, chat, "Разбираю сообщение")
         original = None
         extracted = ""
         if media:
@@ -1045,6 +1131,7 @@ class Bot:
                                     update_error.status)
                 reason = ("Пришли запись в формате OGG с аудио Opus или Vorbis." if error.status == "invalid ogg"
                           else "Получила вложение, но не смогла открыть файл. Пришли его ещё раз, размером до 18 МиБ.")
+                self.pause_progress(update_id, chat)
                 self.reply(update_id, chat, reason, self.get("question"))
                 return
         if mime == "audio/ogg":
@@ -1053,15 +1140,19 @@ class Bot:
             try:
                 if not extracted:
                     if problem := self.allow_model():
+                        self.pause_progress(update_id, chat)
                         self.reply(update_id, chat, problem, self.get("question"))
                         return
+                    self.progress_stage(update_id, chat, "Расшифровываю голосовое")
                     extracted = self.model.transcribe("voice.ogg", original.read_bytes(), mime)
             except ProviderError as error:
                 if self.rules is not None and retryable(error):
                     raise InboxPending() from None
+                self.pause_progress(update_id, chat)
                 self.reply(update_id, chat, MODEL_UNAVAILABLE, self.get("question"))
                 return
             self.sheets.update(f"'{INBOX}'!F{idx}", [[extracted]])
+            self.progress_stage(update_id, chat, "Голосовое расшифровано")
 
         previous = self.get("question")
         revision = None
@@ -1083,6 +1174,7 @@ class Bot:
                 self.reply(update_id, chat, answer, previous)
                 return
         if problem := self.allow_model():
+            self.pause_progress(update_id, chat)
             self.reply(update_id, chat, problem, previous)
             return
         actions = action_catalog(self.sheets.read("'Действия'!A2:G"))
@@ -1115,6 +1207,7 @@ class Bot:
                 raise InboxPending() from None
             response = ("Входящее сохранено. Уточни текстом, что нужно записать или найти."
                         if error.status == "no plan" else MODEL_UNAVAILABLE)
+            self.pause_progress(update_id, chat)
             self.reply(update_id, chat, response, previous)
             return
         batch = candidate["batch"]
@@ -1136,6 +1229,21 @@ class Bot:
             " ".join(str(value) for value in row if value != "") for row in rows
         )
 
+    @staticmethod
+    def diary_record_preview(batch):
+        # The model's plan and any assertion that the candidate is already saved
+        # stay private. Action names have been resolved against the owner's catalog.
+        lines = []
+        for row in batch.rows[:6]:
+            action, quantity, unit = row[3], row[4], str(row[5])
+            unit = unit if re.fullmatch(r"[а-яА-ЯёЁa-zA-Z₽%./²³]{1,12}", unit) else ""
+            amount = f"{quantity} {unit}".strip() if quantity != "" else ""
+            duration = f"{row[6]} мин" if row[6] != "" and row[3] not in MONEY_ACTIONS else ""
+            lines.append(" · ".join(filter(None, (action, amount, duration))))
+        if len(batch.rows) > len(lines):
+            lines.append(f"Ещё записей: {len(batch.rows) - len(lines)}.")
+        return "\n".join(lines)
+
     def review_diary_plan(self, update_id, job, image=None, inbox_row=None, feedback=""):
         payload = job["request"]
         previous = payload.get("previous_question")
@@ -1145,6 +1253,8 @@ class Bot:
         for attempt in range(attempts):
             if (attempt or feedback) and self.allow_model():
                 break
+            if image and not attempt and not feedback:
+                self.progress_stage(update_id, job["chat"], "Разбираю изображение")
             plan = self.model.plan(job["rules"], {**payload, "review_feedback": feedback} if feedback else payload,
                                    PLAN_SCHEMA, image)
             continues = bool(previous and plan.get("continues"))
@@ -1154,18 +1264,28 @@ class Bot:
                 job["continues"] = continues
                 job["question_base"] = self.sheets.spreadsheet_id
                 job["extracted"] = plan.get("extracted")
-                return self.review_diary_question(job, feedback)
+                return self.review_diary_question(update_id, job, feedback)
             extracted = plan["extracted"] if image and plan["extracted"] else payload["transcript"]
             batch, result, question, decision = self.prepare_plan(
                 update_id, job["chat"], plan, job["input_origin"], received, sent, payload["text"],
                 extracted, job["actions"], previous, job["revision"],
             )
             query_result = result if decision == "query" else ""
+            label = "Исправленный черновик" if feedback else "Черновик"
+            if batch:
+                detail = self.diary_record_preview(batch)
+            elif decision == "clarify":
+                detail = "Нужно уточнение, прежде чем записать событие."
+            else:
+                detail = result
+            self.progress_stage(update_id, job["chat"], label, detail)
             if self.diary_reviewer:
                 if self.allow_model():
                     break
+                self.progress_stage(update_id, job["chat"], "Проверяю черновик")
                 result, feedback = self.diary_reviewer.review(
                     payload, plan, decision, batch, result, job["actions"], job["rules"], image=image,
+                    on_revision=lambda detail: self.progress_stage(update_id, job["chat"], "Замечание к черновику", detail),
                 )
                 if feedback:
                     continue
@@ -1191,7 +1311,7 @@ class Bot:
             exclude_origin=job["input_origin"])
 
 
-    def review_diary_question(self, job, feedback=""):
+    def review_diary_question(self, update_id, job, feedback=""):
         # Once classified, retries may change the scope or wording, never the
         # operation. The only Google operations on this branch read evidence.
         reviewer = self.question_reviewer or self.diary_reviewer
@@ -1201,19 +1321,29 @@ class Bot:
                        previous_question=previous if continues else None)
         for _ in range(DIARY_REVIEW_ATTEMPTS):
             self.question_model_call()
+            self.progress_stage(update_id, job["chat"], "Ищу записи в твоей БАЗЕ")
             scoped = {**request, "review_feedback": feedback} if feedback else request
             try:
                 selection = plan_question(self.model, scoped, job["rules"])
                 evidence = self.read_question_evidence(job, selection)
+                if any(part["records"] for part in evidence["sources"].values()):
+                    self.progress_stage(update_id, job["chat"], "Готовлю ответ по найденным записям")
+                else:
+                    self.progress_stage(update_id, job["chat"], "В выбранных данных нет записей")
                 self.question_model_call()
                 draft, clarification = answer_question(self.model, request, selection, evidence, job["rules"], feedback)
             except QuestionNeedsRevision as error:
                 feedback = str(error.status)[:1000]
+                self.progress_stage(update_id, job["chat"], "Замечание к черновику", error.public_reason)
                 continue
+            label = "Исправленный черновик" if feedback else "Черновик"
+            self.progress_stage(update_id, job["chat"], label, draft)
             self.question_model_call()
+            self.progress_stage(update_id, job["chat"], "Проверяю черновик")
             draft, feedback = reviewer.review(
                 request, {"continues": continues, "extracted": job.get("extracted")}, "query", None, draft,
-                job["actions"], job["rules"], query_evidence=evidence)
+                job["actions"], job["rules"], query_evidence=evidence,
+                on_revision=lambda detail: self.progress_stage(update_id, job["chat"], "Замечание к черновику", detail))
             if not feedback:
                 pending = previous.get("resume") if previous and previous.get("kind") == "diary_query" else previous
                 if clarification:
@@ -1239,7 +1369,7 @@ class Bot:
         elif job["correction"]:
             self.fail_diary_audit(update_id, job, "повторная проверка ответа", feedback.strip())
         else:
-            revised = self.review_diary_question({**job, "correction": True}, feedback.strip())
+            revised = self.review_diary_question(update_id, {**job, "correction": True}, feedback.strip())
             self.diary_audits.save(update_id, "ready", revised)
             self.deliver_diary_reply(update_id, revised)
 
@@ -1332,7 +1462,7 @@ class Bot:
             # An answer already sent by an older release can await criticism
             # after an upgrade. It must not be reclassified as a write.
             revised = self.review_diary_question(
-                {**job, "correction": True, "question_base": self.sheets.spreadsheet_id}, feedback.strip())
+                update_id, {**job, "correction": True, "question_base": self.sheets.spreadsheet_id}, feedback.strip())
             self.diary_audits.save(update_id, "ready", revised)
             self.deliver_diary_reply(update_id, revised)
             return
@@ -1373,9 +1503,10 @@ class Bot:
         self.deliver_diary_alert(update_id, info)
 
     def deliver_diary_alert(self, update_id, job):
+        self.pause_progress(update_id, job["chat"])
         self.diary_audits.save(update_id, "alert_sending", job)
         text = ("Марк, нужна проверка разработчика. Не смогла подтвердить обработку сообщения.\n"
-                f"Этап: {job['stage']}. {job['reason']}\n"
+                f"Этап: {job['stage']}.\n"
                 f"Исходник в БАЗЕ: {job['origin']}. Проверка: {update_id}.")
         if job.get("question_base"):
             text = (f"Не смогла подтвердить ответ по твоей БАЗЕ. Этап: {job['stage']}. "
@@ -1494,9 +1625,11 @@ class Bot:
             if audit:
                 self.fail_diary_audit(batch.update_id, audit[1], "запись в БАЗУ", "Связанные строки не подтверждены.")
                 return
+            self.pause_progress(batch.update_id, batch.user)
             self.reply(batch.update_id, batch.user, "Сохранила сообщение. Запись в Дневник пока не подтверждена. "
                        "Зафиксировала сбой для проверки.", batch.question)
             return
+        self.progress_stage(batch.update_id, batch.user, "Сверяю запись с БАЗОЙ")
         result = self.verify_event(batch, self.sheets)
         text = EVENT_UNCONFIRMED
         if result == "verified":
@@ -1518,6 +1651,8 @@ class Bot:
             context = " Связь с Google-таблицей прервалась." if cause.startswith("Apps Script:") else ""
             status = " Повторю проверку автоматически." if state == "queued" else " Зафиксировала сбой для проверки."
             text = "Сохранила сообщение. Запись в Дневник пока не подтверждена." + context + status
+        if not result:
+            self.pause_progress(batch.update_id, batch.user)
         self.reply(batch.update_id, batch.user, text, batch.question, settled_origin=batch.origin if result else None)
 
     def deliver_verified_diary(self, batch, job, *, recovered):
@@ -1558,7 +1693,8 @@ class Bot:
             if audit:
                 _, job = audit
                 if result == "verified":
-                    self.deliver_verified_diary(batch, job, recovered=True)
+                    with self.resume_progress(batch.update_id, batch.user):
+                        self.deliver_verified_diary(batch, job, recovered=True)
                 elif (failure := self.event_writes.incident(batch)) and failure[1] == "needs_review":
                     self.fail_diary_audit(batch.update_id, job, "запись в БАЗУ", failure[0])
                 continue
@@ -1569,7 +1705,8 @@ class Bot:
                 self.event_writes.record_verified(batch, now)
                 text = self.verified_diary_reply(batch, recovered=True)
             try:
-                self.telegram.message(batch.user, text)
+                with self.resume_progress(batch.update_id, batch.user):
+                    self.telegram.message(batch.user, text)
             except TelegramAccessRevoked:
                 if self.diary_recovery:
                     raise
@@ -1670,7 +1807,8 @@ def run_worker():
             account = telegram.api("getMe", {})
         logging.info("Telegram @%s: %s", account["username"],
                      "режим без БАЗЫ" if telegram_only else "готов принимать личные сообщения")
-        bot = Bot(telegram, sheets, model, data, int(owner) if owner else None, provisioner, typing=telegram.typing)
+        bot = Bot(telegram, sheets, model, data, int(owner) if owner else None, provisioner, typing=telegram.typing,
+                  live_progress=LiveProgress(data / "bot.sqlite", telegram))
         bot.bind_telegram_sources(account["id"], os.environ.get("TRACKER_SOURCE_NAMESPACE"))
         if archive := os.environ.get("TRACKER_LEGACY_ORIGINALS_DIR"):
             bot.original_archive = Path(archive)
