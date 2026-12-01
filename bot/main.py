@@ -10,6 +10,7 @@ from pathlib import Path
 import re
 import sqlite3
 import tempfile
+from threading import Event
 import time
 
 from .ai_quota import AIQuota
@@ -31,7 +32,7 @@ from .pilot_check import (
     BOT_USERNAME, GOOGLE_EMAIL, PILOT_CONFIG_REQUIRED, SCRIPT_SETTINGS, legacy_google_settings, report_config,
     verify_telegram,
 )
-from .providers import Model, ProviderError, RecipientUnavailable, ScriptSheets, Sheets, Telegram
+from .providers import Model, ProviderError, RecipientUnavailable, ScriptSheets, Sheets, Telegram, TelegramAccessRevoked
 from .quiet_groups import QuietGroups, configured_tracking_groups
 from .rich_rules import LOCAL_RULES, RichRules
 from .rx_acceptance import Acceptance, serve_operator
@@ -41,6 +42,7 @@ from .voice_check import VoiceCheck
 ROOT = Path(__file__).resolve().parents[1]
 IMAGE_TYPES = {"image/jpeg": ".jpg", "image/png": ".png", "image/webp": ".webp"}
 REQUIRED = ("TELEGRAM_BOT_TOKEN", "TRACKER_DATA_DIR")
+TELEGRAM_INCIDENT_PAUSED = True
 LEDGER_REQUIRED = ("TRACKER_SPREADSHEET_ID",)
 LEDGER_UNAVAILABLE = "Запись в «БАЗУ» пока недоступна. Пришли сообщение заново после её подключения."
 EVENT_UNCONFIRMED = "Входящее сохранено. Запись в «События» ещё проверяю."
@@ -227,6 +229,8 @@ class Bot:
                     with self.db:
                         self.db.execute("INSERT OR REPLACE INTO state VALUES ('offset', ?)", (str(update_id + 1),))
                         self.db.execute("DELETE FROM receipts WHERE id = ?", (update_id,))
+            except TelegramAccessRevoked:
+                raise
             except ProviderError as error:
                 logging.warning("%s", error)
                 time.sleep(20)
@@ -903,9 +907,21 @@ class Bot:
 
 
 def main():
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
+    if TELEGRAM_INCIDENT_PAUSED:
+        logging.warning("Telegram: polling paused by incident hold")
+        Event().wait()
+        return
+    try:
+        run_worker()
+    except TelegramAccessRevoked:
+        logging.warning("Telegram: polling paused after authorization was rejected")
+        Event().wait()
+
+
+def run_worker():
     import fcntl
 
-    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
     telegram_only = os.environ.get("TRACKER_TELEGRAM_ONLY") == "1"
     ai_disabled = os.environ.get("TRACKER_AI_DISABLED") == "1"
     pilot = os.environ.get("TRACKER_PILOT") == "1"
@@ -935,7 +951,7 @@ def main():
     with (data / "bot.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         session = requests.Session()
-        telegram = Telegram(session, os.environ["TELEGRAM_BOT_TOKEN"])
+        telegram = Telegram(session, os.environ["TELEGRAM_BOT_TOKEN"], state_dir=data)
         if pilot:
             account = verify_telegram(telegram, os.environ[BOT_USERNAME])
         sheets = None
@@ -1029,7 +1045,7 @@ def main():
             bot.rx_acceptance = Acceptance(data / "rx-acceptance.sqlite", bot.owner, telegram)
             operator = serve_operator(
                 bot.rx_acceptance, account["id"], operator_token, int(os.environ.get("PORT", "8080")),
-                lambda: Telegram(requests.Session(), os.environ["TELEGRAM_BOT_TOKEN"]),
+                lambda: Telegram(requests.Session(), os.environ["TELEGRAM_BOT_TOKEN"], state_dir=data),
             )
         try:
             bot.run()
