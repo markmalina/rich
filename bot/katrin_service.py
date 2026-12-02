@@ -406,6 +406,7 @@ def run_personal_route(env, mode):
                         break
 
             try:
+                from .katrin_snapshot import PersonalSnapshot
                 from .personal_intake import PersonalHealth
 
                 sheets = ScriptSheets(session, env["KATRIN_PRECHECK_BRIDGE_URL"], env["KATRIN_PRECHECK_BRIDGE_TOKEN"], target)
@@ -455,6 +456,8 @@ def run_personal_route(env, mode):
                     bot.diary_learning = DiaryLearning(bot, review_model, feedback_prompt,
                                                        rules_directory / "shared-diary-rules.sqlite")
                     bot.personal_health = health
+                    if mode == "live":
+                        bot.personal_snapshot = PersonalSnapshot(root)
                     bot.instructions = event_rules + "\n\n" + bot.instructions
                     bot.bind_telegram_sources(account["id"], "bot")
                     destination = [int(profile), target]
