@@ -4,7 +4,7 @@
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from .diary_learning import DiaryLearning, FEEDBACK_SCHEMA
 from .ledger import ledger_rows
@@ -27,6 +27,8 @@ class LearningSheet(FakeGoogle):
     def read(self, area):
         if area == "'Манифест'!A7:D50":
             return self.manifest
+        if area.startswith("'Входящие'!F"):
+            return []
         return super().read(area)
 
     def owner_diary_rows(self, source):
@@ -128,3 +130,17 @@ class DiaryLearningTest(unittest.TestCase):
         update = {"chat": {"id": 7}, "reply_to_message": self.original()}
         self.assertIsNone(self.bot.diary_learning.handle(11, update, "12 повторений"))
         self.critic.plan.assert_not_called()
+
+    def test_spoken_feedback_uses_transcript_instead_of_creating_a_second_event(self):
+        audio = self.bot.directory / "fixture.ogg"
+        audio.write_bytes(b"synthetic audio")
+        self.model.transcribe.return_value = "Исправь на 12 повторений"
+        self.critic.plan.return_value = decision("record", row=1, field="quantity", value="12", evidence="12 повторений")
+        message = {"chat": {"id": 7, "type": "private"}, "from": {"id": 7}, "message_id": 11,
+                   "date": int(NOW.timestamp()), "voice": {"file_id": "fixture"}, "reply_to_message": self.original()}
+        with patch.object(self.bot, "save_receipt_file", return_value=audio):
+            self.bot.handle(11, message, NOW)
+        self.assertIn("Исправила запись", self.telegram.message.call_args.args[1])
+        self.assertEqual(len(self.sheets.events), 2)
+        self.assertEqual(self.sheets.events[0][4], 12)
+        self.model.plan.assert_not_called()

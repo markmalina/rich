@@ -289,7 +289,9 @@ class DiaryLearning:
             catalog = {row[0]: row for row in self.bot.sheets.read("'Действия'!A2:G") if row and row[0]}
             old_action = catalog.get(value_at(target, 3), [])
             new_action = catalog.get(updated, [])
-            if not new_action or updated in FINANCIAL_LABELS or value_at(old_action, 1) != value_at(new_action, 1):
+            unit = value_at(target, 5)
+            if (not new_action or updated in FINANCIAL_LABELS or value_at(old_action, 1) != value_at(new_action, 1)
+                    or (unit and value_at(new_action, 2) and value_at(new_action, 2) != unit)):
                 return "Для этого действия нужна отдельная запись или выбор действия из той же категории."
         if field in {"quantity", "duration"}:
             old = value_at(target, column)
