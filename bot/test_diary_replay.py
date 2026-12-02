@@ -70,6 +70,7 @@ class DiaryReplayTest(unittest.TestCase):
         self.assertIn("Действующее правило Rich.", rules)
         self.assertIn("Моё правило.", rules)
         self.assertEqual(request["text"], self.source)
+        self.assertIs(request["replay"], True)
         self.assertEqual(request["sent_at_msk"], "2026-10-13T06:47:00+03:00")
         self.assertEqual(request["received_at_msk"], request["sent_at_msk"])
         self.assertIsNone(request.get("previous_question"))

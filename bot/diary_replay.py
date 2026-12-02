@@ -136,7 +136,7 @@ def preview(bot, message, update_id):
         revision, instructions = bot.diary_instructions()
         actions = action_catalog(bot.sheets.read("'Действия'!A2:G"))
     payload = {
-        "channel": "private", "assistant": bot.agent_name, "text": text, "transcript": "",
+        "channel": "private", "replay": True, "assistant": bot.agent_name, "text": text, "transcript": "",
         "has_image": bool(image), "sent_at_msk": stamp.isoformat(), "received_at_msk": stamp.isoformat(),
         "previous_question": None, "actions": [[key, *row[1:3]] for key, row in actions.items()],
     }
