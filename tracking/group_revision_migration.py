@@ -14,6 +14,7 @@ FORMULAS = {
     "События": (1, 15, "83ca9cfe5cd46d01e9076101eec1535fa77f62b2ad71a8e22c318cbdfaaee4d7"),
     "Экспорт Faces": (1, 0, "735763a055557c746efdbf2016dbd0c1fb395ee649b5b9a033abc9d3f2d440a8"),
 }
+PRIOR_EXPORT = "e83604cb876f3cfadb059a13f3bea7c67f97a397b027c123f6fb3c11ffdb6557"
 
 
 def group_revision_migration(snapshot):
@@ -31,7 +32,8 @@ def group_revision_migration(snapshot):
         target = spec[title]["rows"][row - 1][column]
         if old == target["formula"]:
             continue
-        if hashlib.sha256(old.encode()).hexdigest() != old_digest:
+        accepted = {old_digest, PRIOR_EXPORT} if title == "Экспорт Faces" else {old_digest}
+        if hashlib.sha256(old.encode()).hexdigest() not in accepted:
             raise ValueError(f"unrecognized formula in {title}")
         updates.append(write_cells(sheet["properties"]["sheetId"], row, column, [{"values": [cell(target)]}]))
     return {"requests": updates}

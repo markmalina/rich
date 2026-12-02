@@ -428,6 +428,12 @@ class ScriptSheets:
             raise ProviderError("Apps Script", "manifest rule row not confirmed")
         return row
 
+    def revise_diary_event(self, before, after, *, message_time):
+        result = self.call("revise_diary_event", "'События'!A:O",
+                           {"rows": [before, after], "messageTime": message_time})
+        if result.get("updated_rows") != 1:
+            raise ProviderError("Apps Script", "diary revision not confirmed")
+
 
 class Model:
     def __init__(self, session, key, model, transcribe_model, transcribe_language=None):

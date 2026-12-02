@@ -112,7 +112,8 @@ def _event_clock_basis(row, stamps):
     if value_at(row, 1) == "":
         return "Время не указано"
     original = event_id.rsplit("-e", 1)[0] if event_id.startswith(("tg-", "tgg-")) else source
-    info = stamps.get(original)
+    latest = stamps.get(source)
+    info = latest if latest and value_at(latest, 2) == "Версия поправки Дневника" else stamps.get(original)
     if info is None:
         return "Основание времени не подтверждено"
     if event_id and f"|{event_id}|" in str(value_at(info, 1)):
