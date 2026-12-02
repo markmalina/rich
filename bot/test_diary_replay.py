@@ -138,10 +138,13 @@ class DiaryReplayTest(unittest.TestCase):
 
     def test_self_correction_sends_each_new_exercise_to_the_independent_check(self):
         actions = [
+            ["Отжимание", "Физические упражнения", "повт.", "", "", "", "Физические упражнения"],
             ["Приседание", "Физические упражнения", "повт.", "", "", "", "Физические упражнения"],
             ["Подтягивание", "Физические упражнения", "повт.", "", "", "", "Физические упражнения"],
         ]
         self.model.plan.return_value = plan("record", events=[
+            event("activity", action="Отжимание", quantity=42),
+            event("activity", action="Отжимание", quantity=23),
             event("activity", action="Приседание", quantity=26, time="06:47", time_source="06:47"),
             event("activity", action="Подтягивание", quantity=7, summary="Второй подход из 7 подтягиваний",
                   time="06:47", time_source=None),
@@ -150,13 +153,33 @@ class DiaryReplayTest(unittest.TestCase):
         read = self.sheets.read
         with patch.object(self.sheets, "read", side_effect=lambda area:
                           actions if area == "'Действия'!A2:G" else read(area)):
-            self.submit("/replay 2026-10-13 06:47 Пятнадцать выпадов… нет, выпады уже называла. "
+            self.submit("/replay 2026-10-13 06:47 Сделала ещё 42 отжимания. Ой, нет. 23 отжимания, это я уже говорила. "
                         "Сделала 26 приседаний и второй подход из 7 подтягиваний.")
         candidate = self.critic.plan.call_args.args[1]
         self.assertEqual([(r["action"], r["quantity"]) for r in candidate["planned_rows"]],
                          [("Приседание", 26), ("Подтягивание", 7)])
         self.assertTrue(all(r["time_defaulted"] for r in candidate["planned_rows"]))
         self.assertIn("Второй подход", self.telegram.message.call_args.args[1])
+
+    def test_self_correction_preserves_a_separate_set_confirmed_later_in_the_text(self):
+        self.model.plan.return_value = plan("record", events=[
+            event("activity", action="Отжимание", quantity=42),
+            event("activity", action="Отжимание", quantity=23),
+        ])
+        self.submit("/replay 2026-10-13 06:47 Сделала ещё 42 отжимания. Нет. 23 отжимания, это уже записано. "
+                    "Вечером всё же сделала ещё 42 отжимания.")
+        candidate = self.critic.plan.call_args.args[1]
+        self.assertEqual([row["quantity"] for row in candidate["planned_rows"]], [42])
+
+    def test_self_correction_with_only_recalled_and_cancelled_sets_has_no_rows(self):
+        self.model.plan.return_value = plan("record", events=[
+            event("activity", action="Отжимание", quantity=42),
+            event("activity", action="Отжимание", quantity=23),
+        ])
+        self.critic.plan.return_value["reply"] = "Поняла, новых подходов нет."
+        self.submit("/replay 2026-10-13 06:47 Сделала ещё 42 отжимания. Нет. 23 отжимания, это уже записано.")
+        candidate = self.critic.plan.call_args.args[1]
+        self.assertEqual((candidate["decision"], candidate["planned_rows"]), ("ignore", []))
 
     def test_explicit_clock_in_text_is_kept_distinct_from_replay_timestamp(self):
         self.model.plan.return_value = plan("record", events=[
@@ -218,6 +241,7 @@ class DiaryReplayTest(unittest.TestCase):
         self.submit("/replay 2026-10-13 06:47 Купила бутылку сока. По кассовому чеку от 13.10 итог 49,20 ₽.")
         rows = self.critic.plan.call_args.args[1]["planned_rows"]
         self.assertEqual([(r["action"], r["quantity"]) for r in rows], [("Приобретение", 1), ("Оплата", -49.20)])
+        self.assertNotIn("time_source", self.model.plan.call_args.args[2]["properties"]["events"]["items"]["properties"])
         self.assertEqual(self.telegram.message.call_args.args[1].count(" · Оплата · "), 1)
 
     def test_model_and_preparation_failures_have_distinct_stages(self):

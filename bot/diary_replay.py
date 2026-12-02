@@ -9,7 +9,7 @@ import logging
 import re
 
 from .diary_review import DIARY_REVIEW_ATTEMPTS
-from .ledger import MOSCOW, PLAN_SCHEMA, action_catalog, met_number, strict_object
+from .ledger import MOSCOW, PLAN_SCHEMA, action_catalog, met_number, single_rub_receipt_total, strict_object
 from .providers import ProviderError, RecipientUnavailable, TelegramAccessRevoked, TelegramFloodWait, TelegramPollConflict
 from .receipt_table import RECEIPT_PLAN_SCHEMA, plain_receipt, table_for_receipt
 
@@ -27,6 +27,9 @@ TEXT_REPLAY_SCHEMA = strict_object({
         "time_source": {"type": ["string", "null"]},
     })},
 })
+RETRACTION = re.compile(r"(?:ой[,\s]+)?(?:[а-яё]+,\s*)?нет[.!]?", re.IGNORECASE)
+RECALL = re.compile(r"\bэто\s+(?:я\s+)?уже\s+(?:говорил[аи]?|записал[аи]?|записано)\b", re.IGNORECASE)
+WORKOUT_COUNT = re.compile(r"(?<![\d.,])(\d{1,5})\s+([а-яё]+)", re.IGNORECASE)
 
 
 STAGE_LABELS = {
@@ -118,6 +121,41 @@ def verify_text_time(plan, text):
             event["time"] = None
 
 
+def remove_retracted_exercises(plan, text):
+    """A standalone correction followed by a recap cannot create another set."""
+    clauses = re.split(r"(?<=[.!?])\s+|\n+", text.strip())
+    excluded = set()
+    for index in range(1, len(clauses) - 1):
+        if not RETRACTION.fullmatch(clauses[index]) or not RECALL.search(clauses[index + 1]):
+            continue
+        cancelled = WORKOUT_COUNT.findall(clauses[index - 1].casefold())
+        recalled = WORKOUT_COUNT.findall(clauses[index + 1].casefold())
+        if len(cancelled) == len(recalled) == 1 and cancelled[0][1] == recalled[0][1]:
+            excluded.update((index - 1, index + 1))
+    if not excluded:
+        return
+
+    def counts(selected):
+        return {
+            (int(quantity), name) for clause in selected for quantity, name in WORKOUT_COUNT.findall(clause.casefold())
+        }
+
+    ignored = counts(clause for index, clause in enumerate(clauses) if index in excluded)
+    kept = counts(clause for index, clause in enumerate(clauses) if index not in excluded)
+    events = []
+    for event in plan["events"]:
+        action = (event["action"] or "").casefold()
+        if event["kind"] == "activity" and action.endswith("ние"):
+            forms = {action, action[:-2] + "ия", action[:-2] + "ий"}
+            stated = {(event["quantity"], name) for name in forms}
+            if stated & ignored and not stated & kept:
+                continue
+        events.append(event)
+    plan["events"] = events
+    if not events and plan["decision"] == "record":
+        plan["decision"] = "ignore"
+
+
 def preview(bot, message, update_id):
     raw = (message.get("text") or message.get("caption") or "").strip()
     if message.get("replay_interrupted"):
@@ -157,15 +195,18 @@ def preview(bot, message, update_id):
         "previous_question": None, "actions": [[key, *row[1:3]] for key, row in actions.items()],
     }
     revision_context = {}
-    schema = RECEIPT_PLAN_SCHEMA if image else TEXT_REPLAY_SCHEMA
+    needs_time_evidence = not image and single_rub_receipt_total(text) is None
+    schema = RECEIPT_PLAN_SCHEMA if image else TEXT_REPLAY_SCHEMA if needs_time_evidence else PLAN_SCHEMA
     for attempt in range(1, DIARY_REVIEW_ATTEMPTS + 1):
         if bot.allow_model():
             return "Этап: разбор исходного сообщения. Планировщик сейчас недоступен."
         with replay_step("plan"):
             request = {**payload, **revision_context}
             plan = bot.model.plan(instructions, request, schema, image)
-            if not image:
+            if needs_time_evidence:
                 verify_text_time(plan, text)
+            if not image:
+                remove_retracted_exercises(plan, text)
             if plan["decision"] == "query":
                 return "Распознан вопрос к БАЗЕ. Поиск по рабочим записям в учебном режиме отключён."
             if plan["decision"] not in {"record", "clarify", "ignore"}:
