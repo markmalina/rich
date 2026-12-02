@@ -102,12 +102,15 @@ class LedgerTest(unittest.TestCase):
         source = "tg-7-2"
         acquire = event("acquisition", summary="Купила орехи", quantity=300, unit="г", resource="Орехи")
         eat = event("fact", action="Завтрак", summary="Съела часть, масса тары неизвестна", resource="Орехи")
-        rows, _ = ledger_rows([acquire, eat], source, NOW, ACTIONS, None)
+        actions = {**ACTIONS, "Завтрак": ["Завтрак", "Приём пищи", "приём"]}
+        rows, _ = ledger_rows([acquire, eat], source, NOW, actions, None)
         self.assertEqual([row[3:7] for row in rows], [
             ["Приобретение", 300, "г", ""], ["Завтрак", "", "", ""],
         ])
         self.assertEqual([row[11] for row in rows], [source + "-e1", source + "-e2"])
         self.assertEqual({row[12] for row in rows}, {"Орехи"})
+        [known], _ = ledger_rows([{**eat, "quantity": 20, "unit": "г"}], source, NOW, actions, None)
+        self.assertEqual(known[4:6], [20, "г"])
         with self.assertRaises(Clarification):
             ledger_rows([{**acquire, "amount": 300}], source, NOW, ACTIONS, None)
 
