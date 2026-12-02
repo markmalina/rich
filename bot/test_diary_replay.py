@@ -7,7 +7,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from .diary_review import DiaryAudits, DiaryReviewer
-from .main import Bot
+from .main import ROOT, Bot
 from .providers import ProviderError, TelegramFloodWait
 from .test_intake_guards import plan
 from .test_tracker import FakeGoogle, NOW, event
@@ -41,7 +41,8 @@ class DiaryReplayTest(unittest.TestCase):
         self.bot.rules = Mock()
         self.bot.rules.read.return_value = ("fixture-rev", "Действующее правило Rich.", [["Моё правило."]])
         self.bot.diary_audits = DiaryAudits(self.bot.db)
-        self.bot.diary_reviewer = DiaryReviewer(self.critic, "Review fixtures")
+        text_review = (ROOT / "tracking" / "diary-replay-review-prompt.md").read_text(encoding="utf-8")
+        self.bot.diary_reviewer = DiaryReviewer(self.critic, "Review fixtures", text_replay_instructions=text_review)
 
 
     def submit(self, text=None, number=41, user=7, **fields):
@@ -78,6 +79,8 @@ class DiaryReplayTest(unittest.TestCase):
         self.assertIn("time_source", self.model.plan.call_args.args[2]["properties"]["events"]["items"]["properties"])
         self.critic.plan.assert_called_once()
         review_instructions = self.critic.plan.call_args.args[0]
+        self.assertIn("Сверка текстового учебного разбора Катрин", review_instructions)
+        self.assertNotIn("Review fixtures", review_instructions)
         self.assertIn("Моё правило.", review_instructions)
         self.assertNotIn("Действующее правило Rich.", review_instructions)
         candidate = self.critic.plan.call_args.args[1]
@@ -86,7 +89,7 @@ class DiaryReplayTest(unittest.TestCase):
         self.assertIs(candidate["replay"], True)
         row = candidate["planned_rows"][0]
         self.assertEqual((row["quantity"], row["unit"]), (13, "повт."))
-        self.assertEqual((row["date"], row["time"]), ("13.10.2026", "06:47:00"))
+        self.assertEqual((row["date"], row["time"]), ("13.10.2026", None))
         self.assertTrue(row["time_defaulted"])
         self.assertIn("source_excerpt", self.critic.plan.call_args.args[2]["properties"])
         self.telegram.message.assert_called_once()
@@ -96,6 +99,7 @@ class DiaryReplayTest(unittest.TestCase):
         self.assertIn("Проект ответа для обычной записи\n«Записала 13 отжиманий.»", result)
         self.assertIn("Предложенные строки\n", result)
         self.assertIn("Отжимание", result.split("Предложенные строки", 1)[1])
+        self.assertIn("06:47:00 (время сообщения)", result)
 
     def test_rejected_plan_has_bounded_review_and_labels_unapproved_rows(self):
         self.critic.plan.return_value = {"verdict": "revise", "feedback": "Внутренняя диагностическая подсказка.",
@@ -306,6 +310,7 @@ class DiaryReplayTest(unittest.TestCase):
         self.telegram.media.assert_called_once_with("large", len(image))
         self.model.plan.assert_called_once()
         self.critic.plan.assert_called_once()
+        self.assertIn("Review fixtures", self.critic.plan.call_args.args[0])
         for model in (self.model, self.critic):
             self.assertEqual(model.plan.call_args.args[1]["text"], caption)
             self.assertEqual(model.plan.call_args.args[-1], (image, "image/jpeg"))
