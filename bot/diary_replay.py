@@ -9,7 +9,7 @@ import logging
 import re
 
 from .diary_review import DIARY_REVIEW_ATTEMPTS
-from .ledger import MOSCOW, PLAN_SCHEMA, action_catalog
+from .ledger import MOSCOW, PLAN_SCHEMA, action_catalog, met_number
 from .providers import ProviderError, RecipientUnavailable, TelegramAccessRevoked, TelegramFloodWait, TelegramPollConflict
 from .receipt_table import RECEIPT_PLAN_SCHEMA, plain_receipt, table_for_receipt
 
@@ -79,7 +79,12 @@ def transport_update(update):
     return update
 
 
-def rows_preview(batch):
+def rows_preview(batch, events):
+    technical_duration = {
+        f"{batch.origin}-e{index}"
+        for index, event in enumerate(events, 1)
+        if event["kind"] == "purchase" and met_number(event["duration"]) is None
+    }
     lines = []
     for row in batch.rows:
         date, clock, summary, action, quantity, unit, duration = row[:7]
@@ -89,7 +94,9 @@ def rows_preview(batch):
             details.append(str(summary))
         if quantity != "":
             details.append(f"{quantity} {unit}".strip())
-        if duration != "":
+        if row[11] in technical_duration:
+            details.append("1 мин по схеме учёта")
+        elif duration != "":
             details.append(f"{duration} мин")
         lines.append(" · ".join(details))
     return "\n".join(lines)
@@ -157,7 +164,7 @@ def preview(bot, message, update_id):
         with replay_step("review"):
             reply, feedback = bot.diary_reviewer.review(
                 payload, plan, decision, batch, draft, actions, instructions,
-                image=image, receipt_table=table, on_revision=public_issues.append)
+                image=image, receipt_table=table, on_revision=public_issues.append, replay=True)
         if not feedback:
             break
     else:
@@ -165,10 +172,10 @@ def preview(bot, message, update_id):
         if public_issues:
             body += "\nЗамечание к черновику\n«" + public_issues[0] + "»"
         if batch:
-            body += "\n\nОтклонённый черновик строк\n" + rows_preview(batch)
+            body += "\n\nОтклонённый черновик строк\n" + rows_preview(batch, plan["events"])
         return body
     if batch:
-        details = "Предложенные строки\n" + rows_preview(batch)
+        details = "Предложенные строки\n" + rows_preview(batch, plan["events"])
     elif decision == "clarify":
         details = "Решение · запросить уточнение."
     else:

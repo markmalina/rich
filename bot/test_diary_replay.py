@@ -77,6 +77,7 @@ class DiaryReplayTest(unittest.TestCase):
         self.critic.plan.assert_called_once()
         candidate = self.critic.plan.call_args.args[1]
         self.assertEqual(candidate["text"], self.source)
+        self.assertIs(candidate["replay"], True)
         row = candidate["planned_rows"][0]
         self.assertEqual((row["quantity"], row["unit"]), (13, "повт."))
         self.assertEqual((row["date"], row["time"]), ("13.10.2026", "06:47:00"))
@@ -139,6 +140,16 @@ class DiaryReplayTest(unittest.TestCase):
         self.assertIn("stage=review reason=provider_error", "\n".join(logs.output))
         self.assertNotIn("private upstream detail", "\n".join(logs.output))
         self.assertNotIn("private upstream detail", self.telegram.message.call_args.args[1])
+
+    def test_purchase_preview_distinguishes_technical_and_reported_minutes(self):
+        purchase = event("purchase", summary="Купила воду", resource="Вода", amount=37, currency="RUB")
+        self.model.plan.return_value = plan("record", events=[purchase, {**purchase, "duration": 1}])
+        self.critic.plan.return_value["reply"] = "Записала две покупки."
+        self.submit("/replay 2026-10-13 06:47 Купила воду дважды. Во второй раз покупка заняла одну минуту.")
+        lines = self.telegram.message.call_args.args[1].split("Предложенные строки\n", 1)[1].splitlines()
+        self.assertEqual(len(lines), 4)
+        self.assertTrue(all(line.endswith("1 мин по схеме учёта") for line in lines[:2]))
+        self.assertTrue(all(line.endswith("1.0 мин") for line in lines[2:]))
 
     def test_model_and_preparation_failures_have_distinct_stages(self):
         self.model.plan.side_effect = ProviderError("OpenAI", "invalid response")

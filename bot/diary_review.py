@@ -114,7 +114,7 @@ class DiaryReviewer:
         return details
 
     def review(self, request, plan, decision, batch, draft, actions, rules="", *, query_evidence=None, image=None,
-               receipt_table=None, on_revision=None):
+               receipt_table=None, on_revision=None, replay=False):
         previous = request.get("previous_question")
         continuation = ({"text": previous["text"], "question": previous["question"]}
                         if previous and plan["continues"] else None)
@@ -136,6 +136,7 @@ class DiaryReviewer:
             **source, "phase": "before_write", "decision": decision, "proposed_reply": draft,
             "planned_rows": self.describe(batch.rows, actions, batch.fallback) if batch else [],
             "proposed_receipt_table": receipt_table,
+            **({"replay": True} if replay else {}),
         }, image=image)
         reply = candidate["reply"].strip()
         if candidate["verdict"] == "accept" and 0 < len(reply) <= 3600:
