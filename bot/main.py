@@ -1095,6 +1095,16 @@ class Bot:
             return MODEL_LIMIT
         return None
 
+    def handle_diary_feedback(self, update_id, message, text):
+        if (self.diary_learning is None or message["chat"]["id"] != self.owner
+                or message.get("forward_origin")):
+            return False
+        response = self.diary_learning.handle(update_id, message, text)
+        if response is None:
+            return False
+        self.reply(update_id, self.owner, response, self.get("question"))
+        return True
+
     def handle(self, update_id, message, received):
         chat = message["chat"]["id"]
         text = message.get("text") or message.get("caption") or ""
@@ -1165,11 +1175,8 @@ class Bot:
         if pending := self.event_writes.find(chat, update_id):
             self.answer_event(pending)
             return
-        if self.diary_learning and chat == self.owner and self.private_media_kind(message) == "text":
-            feedback = self.diary_learning.handle(update_id, message, text)
-            if feedback is not None:
-                self.reply(update_id, chat, feedback, self.get("question"))
-                return
+        if self.private_media_kind(message) == "text" and self.handle_diary_feedback(update_id, message, text):
+            return
         if AMOUNT_INSTRUCTION.match(message.get("text", "")):
             self.correct_quantity(update_id, message, origin, text)
             return
@@ -1229,6 +1236,9 @@ class Bot:
                 return
             self.sheets.update(f"'{INBOX}'!F{idx}", [[extracted]])
             self.progress_stage(update_id, chat, "Голосовое расшифровано")
+            spoken_feedback = "\n".join(filter(None, (text, extracted)))
+            if self.handle_diary_feedback(update_id, message, spoken_feedback):
+                return
 
         previous = self.get("question")
         if mime in IMAGE_TYPES:
