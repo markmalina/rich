@@ -87,14 +87,22 @@ function rxValues_(body, spreadsheet) {
     const result = Sheets.Spreadsheets.Values.get(spreadsheet, range, {valueRenderOption: 'UNFORMATTED_VALUE'});
     return {values: result.values || []};
   }
-  if (body.operation === 'append' &&
-      ((range === "'Входящие'!A:H" && rxRows_(body.rows, 8, 1)) ||
-       (range === "'События'!A:O" && rxRows_(body.rows, 15, 40)))) {
+  if (body.operation === 'append' && range === "'Входящие'!A:H" && rxRows_(body.rows, 8, 1)) {
     return rxLocked_(() => {
       const result = Sheets.Spreadsheets.Values.append({values: body.rows}, spreadsheet, range, {
         valueInputOption: 'RAW', insertDataOption: 'INSERT_ROWS'
       });
       return {updated_rows: result.updates.updatedRows};
+    });
+  }
+  if (body.operation === 'append' && range === "'События'!A:O" && rxRows_(body.rows, 15, 40)) {
+    return rxLocked_(() => {
+      const {sheets} = Sheets.Spreadsheets.get(spreadsheet, {fields: 'sheets(properties(sheetId,title))'});
+      const diary = (sheets || []).find(({properties}) => properties.title === 'События');
+      if (!diary) return {error: 'conflict'};
+      // Values.append can infer a table that begins to the right of column A.
+      Sheets.Spreadsheets.batchUpdate({requests: [rxAppendEvents_(diary.properties.sheetId, body.rows)]}, spreadsheet);
+      return {updated_rows: body.rows.length};
     });
   }
   if (body.operation === 'update' && /^'Входящие'![FGI](?:[2-9]|[1-9][0-9]{1,6})$/.test(range) &&
@@ -216,18 +224,12 @@ function rxReplaceDiaryEvents_(spreadsheet, payload) {
   const ids = new Map((sheets || []).map(({properties}) => [properties.title, properties.sheetId]));
   if (!ids.has('События') || !ids.has('Входящие')) return {error: 'conflict'};
   const diary = ids.get('События');
-  const cell = value => value === '' ? {} : {userEnteredValue: {
-    [typeof value === 'number' ? 'numberValue' : typeof value === 'boolean' ? 'boolValue' : 'stringValue']: value
-  }};
   const setRow = (sheetId, rowIndex, columnIndex, values) => ({updateCells: {
-    start: {sheetId, rowIndex, columnIndex}, rows: [{values: values.map(cell)}], fields: 'userEnteredValue'
+    start: {sheetId, rowIndex, columnIndex}, rows: [{values: values.map(rxLiteralCell_)}], fields: 'userEnteredValue'
   }});
   const requests = events.map(({index}, i) => setRow(diary, index, 0, after[i] || Array(15).fill('')));
   if (after.length > events.length) {
-    requests.push({appendCells: {
-      sheetId: diary, rows: after.slice(events.length).map(row => ({values: row.map(cell)})),
-      fields: 'userEnteredValue'
-    }});
+    requests.push(rxAppendEvents_(diary, after.slice(events.length)));
   }
   requests.push(setRow(ids.get('Входящие'), source + 1, 6, [fallback]));
   Sheets.Spreadsheets.batchUpdate({requests}, spreadsheet);
@@ -300,20 +302,27 @@ function rxReviseDiaryEvent_(spreadsheet, payload) {
   const {sheets} = Sheets.Spreadsheets.get(spreadsheet, {fields: 'sheets(properties(sheetId,title))'});
   const ids = new Map((sheets || []).map(({properties}) => [properties.title, properties.sheetId]));
   if (!ids.has('События') || !ids.has('Входящие')) return {error: 'conflict'};
-  const cell = value => value === '' ? {} : {userEnteredValue: {
-    [typeof value === 'number' ? 'numberValue' : typeof value === 'boolean' ? 'boolValue' : 'stringValue']: value
-  }};
   const flags = [payload.messageTime ? '|' + nextRow[11] + '|' : '', 'Версия поправки Дневника'];
   const requests = [
-    {appendCells: {sheetId: ids.get('События'), rows: after.map(row => ({values: row.map(cell)})),
-      fields: 'userEnteredValue'}},
+    rxAppendEvents_(ids.get('События'), after),
     {updateCells: {
       start: {sheetId: ids.get('Входящие'), rowIndex: inboxIndex, columnIndex: 6},
-      rows: [{values: flags.map(cell)}], fields: 'userEnteredValue'
+      rows: [{values: flags.map(rxLiteralCell_)}], fields: 'userEnteredValue'
     }},
   ];
   Sheets.Spreadsheets.batchUpdate({requests}, spreadsheet);
   return {updated_rows: width};
+}
+
+function rxAppendEvents_(sheetId, rows) {
+  return {appendCells: {sheetId, rows: rows.map(row => ({values: row.map(rxLiteralCell_)})),
+    fields: 'userEnteredValue'}};
+}
+
+function rxLiteralCell_(value) {
+  return value === '' ? {} : {userEnteredValue: {
+    [typeof value === 'number' ? 'numberValue' : typeof value === 'boolean' ? 'boolValue' : 'stringValue']: value
+  }};
 }
 
 function rxRows_(rows, columns, maximum) {

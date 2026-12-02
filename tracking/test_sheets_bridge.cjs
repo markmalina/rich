@@ -89,6 +89,28 @@ test('writes as literal data and rejects a write to the header', () => {
   assert.equal(calls[1][4].valueInputOption, 'RAW');
 });
 
+test('appends event rows from column A without table inference or formula interpretation', () => {
+  const {post, calls} = fixture();
+  const rows = [
+    ['02.12.2026', '09:00:00', '=literal', 'Приобретение', 3, 'шт', '', '', 'tg-test-1', '', '',
+      'tg-test-1-e1', 'Покупки', '', ''],
+    ['02.12.2026', '09:00:00', 'Счёт', 'Оплата', -60, 'RUB', '', '', 'tg-test-1', '', '',
+      'tg-test-1-e1', 'Деньги', '', ''],
+  ];
+  assert.deepEqual(post({operation: 'append', range: "'События'!A:O", rows}), {updated_rows: 2});
+  assert.equal(calls.length, 1);
+  const [operation, {requests}, spreadsheet] = calls[0];
+  assert.equal(operation, 'batch');
+  assert.equal(spreadsheet, id);
+  const [{appendCells}] = requests;
+  assert.equal(appendCells.sheetId, 1);
+  assert.equal(appendCells.rows[0].values[0].userEnteredValue.stringValue, '02.12.2026');
+  assert.equal(appendCells.rows[0].values[2].userEnteredValue.stringValue, '=literal');
+  assert.equal(appendCells.rows[1].values[4].userEnteredValue.numberValue, -60);
+  assert.equal(appendCells.rows[1].values[8].userEnteredValue.stringValue, 'tg-test-1');
+  assert.equal(appendCells.rows[1].values.length, 15);
+});
+
 test('adds one Manifest rule, verifies it, and stays idempotent on a repeat', () => {
   const range = "'Манифест'!A7:D50";
   const values = {[range]: [['Existing', 'keep'], [], ['', '', '', '=1+1']]};
