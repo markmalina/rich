@@ -98,6 +98,19 @@ class LedgerTest(unittest.TestCase):
         with self.assertRaises(Clarification):
             ledger_rows([event("purchase", currency="RUB")], "tg-7-2", NOW, ACTIONS, None)
 
+    def test_acquisition_preserves_known_goods_without_a_financial_row(self):
+        source = "tg-7-2"
+        acquire = event("acquisition", summary="Купила орехи", quantity=300, unit="г", resource="Орехи")
+        eat = event("fact", action="Завтрак", summary="Съела часть, масса тары неизвестна", resource="Орехи")
+        rows, _ = ledger_rows([acquire, eat], source, NOW, ACTIONS, None)
+        self.assertEqual([row[3:7] for row in rows], [
+            ["Приобретение", 300, "г", ""], ["Завтрак", "", "", ""],
+        ])
+        self.assertEqual([row[11] for row in rows], [source + "-e1", source + "-e2"])
+        self.assertEqual({row[12] for row in rows}, {"Орехи"})
+        with self.assertRaises(Clarification):
+            ledger_rows([{**acquire, "amount": 300}], source, NOW, ACTIONS, None)
+
     def test_same_size_fee_and_two_distinct_receipts_remain_separate(self):
         actions = action_catalog(ACTIONS.values())
         purchase = event("purchase", summary="Купила чай", party="Магазин", amount=81, currency="RUB")

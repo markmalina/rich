@@ -64,7 +64,7 @@ PLAN_SCHEMA = strict_object({
     "message": {"type": "string"},
     "extracted": {"type": ["string", "null"]},
     "events": {"type": "array", "items": strict_object({
-        "kind": {"type": "string", "enum": ["activity", "purchase", "fact", *FINANCE_ACTIONS]},
+        "kind": {"type": "string", "enum": ["activity", "purchase", "acquisition", "fact", *FINANCE_ACTIONS]},
         **optional_fields(EVENT_FIELDS),
     })},
     "query": strict_object(optional_fields(QUERY_FIELDS)),
@@ -257,6 +257,15 @@ def ledger_rows(events, origin, received, actions, default_weight, *, source_tex
             ]
 
         kind = event["kind"]
+        if kind == "acquisition":
+            if event["amount"] is not None or event["currency"]:
+                raise Clarification("Уточни итог покупки и валюту.")
+            if event["quantity"] is not None and event["quantity"] <= 0:
+                raise Clarification("Какое количество было куплено?")
+            quantity, unit = (1, "покупка") if event["quantity"] is None else (event["quantity"], event["unit"])
+            result.append(row(PURCHASE_ACTION, quantity, unit, event["resource"] or "Покупка",
+                              event["account"], event["party"], duration, face=event["face_text"] or ""))
+            continue
         if kind == "purchase" or kind in FINANCE_ACTIONS:
             amount = event["amount"]
             currency = event["currency"] or ""
