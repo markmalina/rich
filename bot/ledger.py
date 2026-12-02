@@ -40,8 +40,8 @@ AMOUNT_RUB = re.compile(r"(?<![\d.,])(\d{1,12}(?:[.,]\d{1,2})?)\s*(?:₽|руб\
 PAYMENT_DESCRIPTION = re.compile(r"^оплат[аиу]\s+(?:покупк[аиу]|чек[ау])\b", re.IGNORECASE)
 FOOD_WEIGHT = r"([0-9]{1,6}(?:[.,][0-9]{1,3})?)\s*(грамм(?:а|ов)?|гр\.?|г|килограмм(?:а|ов)?|кг)"
 PACKAGED_FOOD = re.compile(
-    rf"(?:я\s+)?купила?\s+([^,.;?!\n]{{1,120}}?),?\s+{FOOD_WEIGHT}\s*,\s*"
-    rf"съела?(?:\s+часть)?\s*,\s*(?:остал(?:ся|ось|ась)\s+(?:(?:пакет|пачка|контейнер)\s+)?|остаток\s+)"
+    rf"(?:я\s+)?(купила?)\s+([^,.;?!\n]{{1,120}}?),?\s+{FOOD_WEIGHT}\s*,\s*"
+    rf"(съела?)(?:\s+часть)?\s*,\s*(?:остал(?:ся|ось|ась)\s+(?:(?:пакет|пачка|контейнер)\s+)?|остаток\s+)"
     rf"{FOOD_WEIGHT}\s+(?:вместе\s+)?с\s+(?:упаковкой|пакетом|тарой|контейнером)[.!]?",
     re.IGNORECASE,
 )
@@ -88,7 +88,7 @@ def packaged_food_plan(text, actions):
                    if value_at(actions.get(name, []), 1) == "Приём пищи"), None)
     if not match or not action:
         return None
-    item, bought, bought_unit, left, left_unit = match.groups()
+    bought_verb, item, bought, bought_unit, ate_verb, left, left_unit = match.groups()
     if re.search(r"\bза\s+\d|₽|\b(?:рубл\w*|чек\w*)\b", item, re.IGNORECASE):
         return None
     quantity = float(bought.replace(",", "."))
@@ -97,12 +97,13 @@ def packaged_food_plan(text, actions):
     bought_unit = "кг" if bought_unit.casefold().startswith("к") else "г"
     left_unit = "кг" if left_unit.casefold().startswith("к") else "г"
     purchase = {**dict.fromkeys(EVENT_FIELDS), "kind": "acquisition", "resource": item,
-                "summary": f"Куплено: {item}", "quantity": quantity, "unit": bought_unit}
+                "summary": f"{bought_verb.capitalize()} {item}", "quantity": quantity, "unit": bought_unit}
     meal = {**dict.fromkeys(EVENT_FIELDS), "kind": "fact", "action": action, "resource": item,
-            "summary": f"Съедена часть: {item}. Остаток {left.replace('.', ',')} {left_unit} с упаковкой. Вес порции неизвестен"}
+            "summary": f"{ate_verb.capitalize()} часть. Остаток {left.replace('.', ',')} {left_unit} с упаковкой. Вес порции неизвестен"}
     return {"decision": "record", "continues": False, "extracted": None,
             "query": dict.fromkeys(QUERY_FIELDS), "events": [purchase, meal],
-            "message": f"Записала покупку: {item}, {bought.replace('.', ',')} {bought_unit}, и факт употребления. "
+            "message": f"Записала, что ты {bought_verb.lower()} {item} ({bought.replace('.', ',')} {bought_unit}) "
+                       f"и {ate_verb.lower()} часть. "
                        "Сколько весит пустая упаковка? Тогда можно посчитать порцию."}
 
 
