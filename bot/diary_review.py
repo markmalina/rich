@@ -180,7 +180,7 @@ class DiaryReviewer:
                 "unconfirmed_answer": job.get("unconfirmed_answer", False),
             })
             return "" if checked["verdict"] == "accept" else self.feedback(checked)
-        verdict = self.check(job["rules"], {
+        verdict = self.check(job.get("review_rules", job["rules"]), {
             "phase": "after_delivery", "assistant": request["assistant"], "text": request["text"],
             "transcript": request["transcript"], "sent_at_msk": request["sent_at_msk"],
             "extracted_attachment": job["extracted"], "continuation": continuation,

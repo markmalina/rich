@@ -133,7 +133,7 @@ def preview(bot, message, update_id):
         image = (data, "image/jpeg")
 
     with replay_step("rules"):
-        revision, instructions = bot.diary_instructions()
+        revision, instructions, manifest = bot.diary_instructions()
         actions = action_catalog(bot.sheets.read("'Действия'!A2:G"))
     payload = {
         "channel": "private", "replay": True, "assistant": bot.agent_name, "text": text, "transcript": "",
@@ -163,7 +163,7 @@ def preview(bot, message, update_id):
         public_issues = []
         with replay_step("review"):
             reply, feedback = bot.diary_reviewer.review(
-                payload, plan, decision, batch, draft, actions, instructions,
+                payload, plan, decision, batch, draft, actions, manifest,
                 image=image, receipt_table=table, on_revision=public_issues.append, replay=True)
         if not feedback:
             break
