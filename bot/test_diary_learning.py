@@ -1,0 +1,130 @@
+# SPDX-FileCopyrightText: 2026 System Rich contributors
+# SPDX-License-Identifier: AGPL-3.0-only
+
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import Mock
+
+from .diary_learning import DiaryLearning, FEEDBACK_SCHEMA
+from .ledger import ledger_rows
+from .main import Bot
+from .test_tracker import ACTIONS, FakeGoogle, NOW, event
+
+
+def decision(route, **fields):
+    return {**dict.fromkeys(FEEDBACK_SCHEMA["properties"]), "route": route,
+            "field": "none", "shared_code": "none", **fields}
+
+
+class LearningSheet(FakeGoogle):
+    def __init__(self):
+        super().__init__()
+        self.manifest = [["Ручное правило", "Учитывай только выполненное."]]
+        self.basis = {}
+        self.replacements = 0
+
+    def read(self, area):
+        if area == "'Манифест'!A7:D50":
+            return self.manifest
+        return super().read(area)
+
+    def owner_diary_rows(self, source):
+        if source == "manifest":
+            return "Манифест", [*([[]] * 6), *self.manifest]
+        if source == "time_basis":
+            return "Входящие", [[row[0], self.basis.get(row[0], "")] for row in self.inbox]
+        if source == "inbox":
+            return "Входящие", [[*row[:4], row[5]] for row in self.inbox]
+        raise AssertionError(source)
+
+    def append_manifest_rule(self, title, rule, operation_id):
+        for index, row in enumerate(self.manifest, 7):
+            if row[1] == rule:
+                return index
+        self.manifest.append([title, rule, operation_id])
+        return len(self.manifest) + 6
+
+    def replace_diary_events(self, origin, before, after, fallback):
+        assert [row for row in self.events if row[8] == origin] == before
+        self.events = [row for row in self.events if row[8] != origin] + after
+        self.basis[origin] = fallback
+        self.replacements += 1
+
+
+class DiaryLearningTest(unittest.TestCase):
+    def setUp(self):
+        directory = Path(self.enterContext(TemporaryDirectory()))
+        self.sheets, self.telegram, self.model, self.critic = LearningSheet(), Mock(), Mock(), Mock()
+        self.bot = Bot(self.telegram, self.sheets, self.model, directory, 7)
+        self.addCleanup(self.bot.db.close)
+        self.bot.agent_name = "Катрин"
+        self.bot.diary_learning = DiaryLearning(self.bot, self.critic, "Feedback instructions", directory / "shared.db")
+        self.sheets.inbox.append(["tg-7-10", 0, "Telegram", "Сделала 16 отжиманий", "", "", "", ""])
+        self.sheets.events, self.sheets.basis["tg-7-10"] = ledger_rows([
+            event("activity", action="Отжимание", quantity=16, summary="16 отжиманий"),
+            event("fact", action="Яблоко", quantity=1),
+        ], "tg-7-10", NOW, ACTIONS, None)
+
+    def send(self, text, number=11, reply=None):
+        message = {"chat": {"id": 7, "type": "private"}, "from": {"id": 7},
+                   "message_id": number, "date": int(NOW.timestamp()), "text": text}
+        if reply is not None:
+            message["reply_to_message"] = reply
+        self.bot.handle(number, message, NOW)
+        return self.telegram.message.call_args.args[1]
+
+    @staticmethod
+    def original():
+        return {"message_id": 10, "from": {"id": 7}, "text": "Сделала 16 отжиманий"}
+
+    def test_patch_selects_one_linked_row_and_repeats_safely(self):
+        self.critic.plan.return_value = decision("record", row=1, field="quantity", value="12", evidence="12 повторений")
+        original_neighbor = list(self.sheets.events[1])
+        self.bot.diary_learning.remember_reply(22, "tg-7-10")
+        reply = {"message_id": 22, "from": {"is_bot": True}, "text": "Записала 16"}
+        self.assertIn("Исправила запись", self.send("Исправь на 12 повторений", reply=reply))
+        self.bot.put("response", None)
+        self.assertIn("Исправила запись", self.send("Исправь на 12 повторений", reply=reply))
+        self.assertEqual(self.sheets.events[0][2:5], ["12 отжиманий", "Отжимание", 12])
+        self.assertEqual(self.sheets.events[1], original_neighbor)
+        self.assertEqual(self.sheets.replacements, 1)
+        self.critic.plan.assert_called_once()
+
+    def test_personal_rule_is_read_on_the_next_message_and_other_rules_are_unchanged(self):
+        self.critic.plan.return_value = decision("personal", title="Моя зарядка", rule="Слово разминка означает зарядку.",
+                                                evidence="разминка означает зарядку")
+        self.assertIn("Сохранила в твоём Манифесте", self.send("Впредь разминка означает зарядку."))
+        self.assertEqual(self.sheets.manifest[0][0], "Ручное правило")
+        self.assertEqual(len(self.sheets.manifest), 2)
+        self.assertIn("Слово разминка означает зарядку.", self.bot.diary_instructions()[1])
+        self.assertNotIn("rich-feedback", self.bot.diary_instructions()[1])
+        self.assertEqual(self.sheets.replacements, 0)
+
+    def test_shared_activation_uses_only_synthetic_rules_and_examples(self):
+        self.critic.plan.return_value = decision("shared", shared_code="intent_is_not_event",
+                                                evidence="план отдельный", rule="Закрытая фраза")
+        self.model.plan.return_value = {"cases": ["skip", "record", "skip"]}
+        self.assertIn("Общее правило проверила и добавила",
+                      self.send("Поправка: план отдельный от факта.", reply=self.original()))
+        payload = self.model.plan.call_args.args[1]
+        self.assertNotIn("Закрытая фраза", str(payload))
+        self.assertNotIn("Сделала 16 отжиманий", str(payload))
+        self.assertIn("при прямом указании", self.bot.diary_instructions()[1])
+        self.assertEqual(len(self.sheets.manifest), 1)
+        self.assertEqual(self.sheets.replacements, 0)
+
+    def test_bad_evidence_and_failed_shared_check_leave_working_state_alone(self):
+        self.critic.plan.return_value = decision("record", row=1, field="quantity", value="13", evidence="12 повторений")
+        self.assertIn("Укажи новое значение", self.send("Исправь на 12 повторений", reply=self.original()))
+        self.critic.plan.return_value = decision("shared", shared_code="intent_is_not_event", evidence="это был план")
+        self.model.plan.return_value = {"cases": ["record", "record", "record"]}
+        self.assertIn("не пройдена", self.send("Поправка: это был план.", number=12, reply=self.original()))
+        self.assertEqual(self.sheets.events[0][4], 16)
+        self.assertEqual(self.bot.diary_learning.shared_instructions(), "")
+
+    def test_preexisting_clarification_is_not_reclassified_as_learning(self):
+        self.bot.put("question", {"origin": "tg-7-10"})
+        update = {"chat": {"id": 7}, "reply_to_message": self.original()}
+        self.assertIsNone(self.bot.diary_learning.handle(11, update, "12 повторений"))
+        self.critic.plan.assert_not_called()

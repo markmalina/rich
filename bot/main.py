@@ -234,6 +234,7 @@ class Bot:
         self.diary_reviewer = None
         self.question_reviewer = None
         self.diary_audits = None
+        self.diary_learning = None
         self.diary_replay_enabled = False
         self.replay_reply = None
         self.diary_recovery = False
@@ -1164,6 +1165,11 @@ class Bot:
         if pending := self.event_writes.find(chat, update_id):
             self.answer_event(pending)
             return
+        if self.diary_learning and chat == self.owner and self.private_media_kind(message) == "text":
+            feedback = self.diary_learning.handle(update_id, message, text)
+            if feedback is not None:
+                self.reply(update_id, chat, feedback, self.get("question"))
+                return
         if AMOUNT_INSTRUCTION.match(message.get("text", "")):
             self.correct_quantity(update_id, message, origin, text)
             return
@@ -1305,13 +1311,15 @@ class Bot:
             local_rules = read_manifest_range(self.sheets, LOCAL_RULES)
         else:
             revision, instructions, local_rules = self.rules.read(self.sheets)
-        manifest = self.diary_rule_text("Пункты Манифеста владельца", local_rules) if local_rules else ""
-        return revision, instructions + manifest, manifest
+        local_text = self.diary_rule_text("Пункты Манифеста владельца", local_rules) if local_rules else ""
+        shared = self.diary_learning.shared_instructions() if self.diary_learning else ""
+        return revision, instructions + shared + local_text, shared + local_text
 
     @staticmethod
     def diary_rule_text(title, rows):
         return "\n\n" + title + " (применять в рамках поддерживаемой схемы):\n" + "\n".join(
-            " ".join(str(value) for value in row if value != "") for row in rows
+            " ".join(str(value) for value in row if value != "" and not str(value).startswith("rich-feedback-"))
+            for row in rows
         )
 
     @staticmethod
@@ -1552,6 +1560,8 @@ class Bot:
         job = {**job, "receipt": {"message_id": receipt["message_id"], "text": text, "table": sent_table},
                "expected": expected}
         self.diary_audits.save(update_id, "sent", job)
+        if self.diary_learning and job["chat"] == self.owner and job.get("batch"):
+            self.diary_learning.remember_reply(receipt["message_id"], job["origin"])
         if job.get("image"):
             logging.info("Telegram photo reply: update=%s, receipt confirmed, text_matches=%s, "
                          "native_table=%s, cells_match=%s",
