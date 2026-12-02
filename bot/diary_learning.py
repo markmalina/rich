@@ -4,6 +4,7 @@
 """Apply owner feedback to a diary, its Manifest, or verified shared rules."""
 
 import datetime as dt
+from decimal import Decimal
 from hashlib import sha256
 import json
 import math
@@ -20,7 +21,29 @@ FEEDBACK = re.compile(
     r"^(?:к[аэ]трин[,!\s]+)?(?:исправь|поправь|исправление|поправка|на будущее|впредь|запомни|"
     r"запиши в (?:мой )?манифест|(?:ты\s+)?(?:неверно|неправильно|ошиблась))\b", re.IGNORECASE,
 )
-NUMBER = re.compile(r"(?<![\w.,])[+-]?\d+(?:[.,]\d+)?(?![\w.,])")
+NUMBER = re.compile(r"(?<![\w.,:])[+−-]?[0-9]+(?:[.,][0-9]+)?(?![0-9]|[.,:][0-9])")
+AFTER_NUMBER = re.compile(r"[^\S\r\n]*(°[^\W\d_]+|[^\W\d_]+|[%°₽$€£])")
+NUMERIC_VALUE = re.compile(r"[+−-]?[0-9]+(?:[.,][0-9]+)?")
+MEASURES = {
+    ("масса", "0.001"): "г грамм грамма граммов g",
+    ("масса", "1"): "кг килограмм килограмма килограммов kg",
+    ("объём", "0.001"): "мл миллилитр миллилитра миллилитров ml",
+    ("объём", "1"): "л литр литра литров l",
+    ("расстояние", "1"): "м метр метра метров m",
+    ("расстояние", "1000"): "км километр километра километров km",
+    ("длительность", "1"): "сек с секунда секунды секунд s",
+    ("длительность", "60"): "мин минута минуты минут min",
+    ("длительность", "3600"): "ч час часа часов h",
+    ("повторение", "1"): "повт повтор повторов повторение повторения повторений отжиманий подтягиваний приседаний",
+    ("раз", "1"): "раз раза",
+    ("подход", "1"): "подход подхода подходов",
+    ("штука", "1"): "шт штука штуки штук",
+    ("порция", "1"): "порция порции порций",
+    ("бутылка", "1"): "бутылка бутылки бутылок",
+}
+MEASURE_UNITS = {alias: key for key, aliases in MEASURES.items() for alias in aliases.split()}
+AFTER_VALUE = {"и", "а", "но", "это", "пожалуйста", "точнее", "вместо", "в", "на", "за"}
+NUMBER_MARKS = str.maketrans(",−", ".-")
 CLOCK = re.compile(r"(?<![\d:])([01]?\d|2[0-3]):([0-5]\d)(?::([0-5]\d))?(?![\d:])")
 FUTURE_RULE = re.compile(
     r"\b(?:на\s+будущее|впредь|всегда|запомни|манифест|отныне|когда\s+я\s+говорю)\b", re.IGNORECASE,
@@ -90,17 +113,51 @@ def rule_text(value, limit):
     return cleaned if 0 < len(cleaned) <= limit else ""
 
 
-def normalized_patch(field, value, evidence):
+def numeric_patch(value, evidence, text, unit):
+    if not NUMERIC_VALUE.fullmatch(value):
+        raise ValueError("unconfirmed number")
+    numeric = Decimal(value.translate(NUMBER_MARKS))
+    starts = [match.start() for match in re.finditer(re.escape(evidence), text)]
+    if numeric < 0 or len(starts) != 1:
+        raise ValueError("unconfirmed number")
+    start = starts[0]
+    numbers = tuple(NUMBER.finditer(text))
+    matches = [match for match in numbers
+               if start <= match.start() and match.end() <= start + len(evidence)]
+    if len(matches) != 1 or Decimal(matches[0][0].translate(NUMBER_MARKS)) != numeric:
+        raise ValueError("unconfirmed number")
+    if len(numbers) > 1 and re.search(r"\bили\b", text, re.IGNORECASE):
+        raise ValueError("ambiguous number")
+    match = matches[0]
+    before, after = text[:match.start()], text[match.end():]
+    if (re.match(r"\s*[-–—]\s*[0-9]", after)
+            or re.search(r"[0-9]\s*[-–—]\s*$", before)):
+        raise ValueError("ambiguous number")
+    suffix = AFTER_NUMBER.match(after)
+    if suffix:
+        spoken = suffix[1].casefold()
+        if spoken not in AFTER_VALUE:
+            target = str(unit).strip().rstrip(".").casefold()
+            source_measure, target_measure = MEASURE_UNITS.get(spoken), MEASURE_UNITS.get(target)
+            if source_measure and target_measure and source_measure[0] == target_measure[0]:
+                if re.match(r"\s*[0-9]", after[suffix.end():]):
+                    raise ValueError("compound measure")
+                numeric *= Decimal(source_measure[1]) / Decimal(target_measure[1])
+            elif spoken != target:
+                raise ValueError("incompatible unit")
+    result = float(numeric)
+    if not math.isfinite(result):
+        raise ValueError("unconfirmed number")
+    return result
+
+
+def normalized_patch(field, value, evidence, text, unit):
     if field in {"description", "action"}:
         if not rule_text(value, 500) or value.casefold() not in evidence.casefold():
             raise ValueError("unconfirmed wording")
         return value, 2 if field == "description" else 3
     if field in {"quantity", "duration"}:
-        numeric = float(value.replace(",", "."))
-        examples = [float(match.replace(",", ".")) for match in NUMBER.findall(evidence)]
-        if not math.isfinite(numeric) or numeric < 0 or numeric not in examples:
-            raise ValueError("unconfirmed number")
-        return numeric, 4 if field == "quantity" else 6
+        return numeric_patch(value, evidence, text, unit), 4 if field == "quantity" else 6
     if field == "date":
         date = dt.date.fromisoformat(value)
         if not any(rendering in evidence for rendering in (value, date.strftime("%d.%m.%Y"))):
@@ -212,7 +269,7 @@ class DiaryLearning:
         if route in {"clarify", "ignore"} or not evidence or evidence not in text:
             return compact(plan.get("question"), 240) or FOLLOW_UP
         if route == "record":
-            return self.correct(source, plan, evidence)
+            return self.correct(source, plan, evidence, text)
         if route == "personal":
             if not FUTURE_RULE.search(text):
                 return "Это правило для будущих сообщений или поправка к одной записи?"
@@ -257,20 +314,23 @@ class DiaryLearning:
             raise ProviderError("Дневник", "shared rule unconfirmed")
         return f"Общее правило проверила и добавила. {rule}"
 
-    def correct(self, source, plan, evidence):
+    def correct(self, source, plan, evidence, text):
         if not source:
             return FOLLOW_UP
         field, value, index = plan["field"], plan["value"], plan["row"]
         if field not in PATCH_TYPES or not value or type(index) not in {int, float} or index != int(index) or index < 1:
             return "Какое событие и какое значение нужно исправить?"
-        try:
-            updated, column = normalized_patch(field, value, evidence)
-        except ValueError:
-            return "Укажи новое значение явно, чтобы я могла его сверить."
         before = plan.get("snapshot") or []
         if index > len(before):
             return "Не нашла подтверждённую строку для этой поправки. " + FOLLOW_UP
         target = before[int(index) - 1]
+        unit = "мин" if field == "duration" else value_at(target, 5)
+        try:
+            updated, column = normalized_patch(field, value, evidence, text, unit)
+        except ValueError:
+            if field in {"quantity", "duration"} and unit:
+                return f"Укажи новое значение для этой записи одним числом в «{unit}»."
+            return "Укажи новое значение явно, чтобы я могла его сверить."
         event_id = value_at(target, 11)
         all_rows = self.bot.sheets.read("'События'!A2:O")
         active = [row for row in current_events(all_rows) if value_at(row, 11) == event_id]
@@ -317,4 +377,6 @@ class DiaryLearning:
             _, confirmed_times = self.bot.sheets.owner_diary_rows("time_basis")
             if not any(value_at(row, 0) == source and value_at(row, 1) == notes for row in confirmed_times):
                 raise ProviderError("Дневник", "feedback time basis unconfirmed")
-        return f"Исправила запись «{value_at(target, 3)}». Новое значение — {value}."
+        shown = (f"{format(updated, '.15g')} {unit}".rstrip()
+                 if field in {"quantity", "duration"} else value)
+        return f"Исправила запись «{value_at(target, 3)}». Новое значение — {shown}."
