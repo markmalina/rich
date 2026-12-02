@@ -13,7 +13,7 @@ import sqlite3
 from contextlib import closing
 
 from .event_write import row_fingerprints
-from .ledger import (FINANCIAL_LABELS, Clarification, current_events, strict_object, value_at)
+from .ledger import (FINANCIAL_LABELS, TELEGRAM_SOURCE, Clarification, current_events, strict_object, value_at)
 from .providers import ProviderError
 
 
@@ -49,6 +49,8 @@ FUTURE_RULE = re.compile(
     r"\b(?:на\s+будущее|впредь|всегда|запомни|манифест|отныне|когда\s+я\s+говорю)\b", re.IGNORECASE,
 )
 FOLLOW_UP = "Ответь на исходное сообщение или моё подтверждение и скажи, что именно изменить."
+UNDO = re.compile(r"(?:/undo|отмени(?: последнюю)? поправку)[.!]?", re.IGNORECASE)
+REVISION_MARKER = "Версия поправки Дневника"
 
 # Runtime promotion stores only a code. The rules and regression inputs are
 # reviewed project assets, independent of the owner's wording or data.
@@ -208,10 +210,11 @@ class DiaryLearning:
         return None
 
     def handle(self, update_id, message, text):
-        signature = text.lstrip()
-        if not signature or signature.startswith("/"):
+        signature = text.strip()
+        undo = bool(UNDO.fullmatch(signature))
+        if not signature or signature.startswith("/") and not undo:
             return None
-        marked = FEEDBACK.match(signature)
+        marked = undo or FEEDBACK.match(signature)
         source = self.source_for(message)
         if not marked and not source:
             return None
@@ -225,23 +228,27 @@ class DiaryLearning:
         if saved:
             source, plan = saved[0], json.loads(saved[1])
         else:
-            if self.bot.allow_model():
-                return "Пока не смогла проверить поправку. Исходное сообщение сохранено."
-            rows, original, snapshot = self.read_source(source)
-            reply = message.get("reply_to_message") or {}
-            plan = self.reviewer.plan(self.instructions, {
-                "feedback": text, "original": original, "linked_rows": rows,
-                "previous_reply": compact(reply.get("text"), 2400) if source and reply.get("from", {}).get("is_bot") else "",
-                "manifest": self.bot.diary_instructions()[2], "shared_codes": list(SHARED_RULES),
-            }, FEEDBACK_SCHEMA)
-            if plan["route"] == "ignore" and not marked:
-                return None
-            if plan["route"] == "record":
-                plan["snapshot"] = snapshot
+            if undo:
+                plan = {"route": "undo"}
+            else:
+                if self.bot.allow_model():
+                    return "Пока не смогла проверить поправку. Исходное сообщение сохранено."
+                rows, original, snapshot = self.read_source(source)
+                reply = message.get("reply_to_message") or {}
+                plan = self.reviewer.plan(self.instructions, {
+                    "feedback": text, "original": original, "linked_rows": rows,
+                    "previous_reply": compact(reply.get("text"), 2400) if source and reply.get("from", {}).get("is_bot") else "",
+                    "manifest": self.bot.diary_instructions()[2], "shared_codes": list(SHARED_RULES),
+                }, FEEDBACK_SCHEMA)
+                if plan["route"] == "ignore" and not marked:
+                    return None
+                if plan["route"] == "record":
+                    plan["snapshot"] = snapshot
             with self.bot.db:
                 self.bot.db.execute("INSERT INTO diary_feedback VALUES (?, ?, ?, NULL)",
                                     (update_id, source, json.dumps(plan, ensure_ascii=False)))
-        response = self.apply(update_id, source, plan, text)
+        origin = self.bot.source_id(message["chat"]["id"], message["message_id"])
+        response = self.apply(update_id, origin, source, plan, text)
         with self.bot.db:
             self.bot.db.execute("UPDATE diary_feedback SET response=? WHERE update_id=?", (response, update_id))
         return response
@@ -254,7 +261,9 @@ class DiaryLearning:
         if len(matches) != 1:
             return [], "", []
         original = matches[0]
-        rows = [row for row in self.bot.sheets.read("'События'!A2:O") if value_at(row, 8) == source]
+        history = self.bot.sheets.read("'События'!A2:O")
+        event_ids = {value_at(row, 11) for row in history if value_at(row, 8) == source and value_at(row, 11)}
+        rows = [row for row in current_events(history) if value_at(row, 11) in event_ids]
         compact_rows = [
             {"row": i, "date": value_at(row, 0), "time": value_at(row, 1),
              "description": value_at(row, 2), "action": value_at(row, 3),
@@ -263,13 +272,15 @@ class DiaryLearning:
         ]
         return compact_rows, "\n".join(str(value_at(original, i)) for i in (3, 4)).strip()[:6000], rows
 
-    def apply(self, update_id, source, plan, text):
+    def apply(self, update_id, origin, source, plan, text):
         route = plan["route"]
+        if route == "undo":
+            return self.undo(source, origin)
         evidence = (plan.get("evidence") or "").strip()
         if route in {"clarify", "ignore"} or not evidence or evidence not in text:
             return compact(plan.get("question"), 240) or FOLLOW_UP
         if route == "record":
-            return self.correct(source, plan, evidence, text)
+            return self.correct(source, origin, plan, evidence, text)
         if route == "personal":
             if not FUTURE_RULE.search(text):
                 return "Это правило для будущих сообщений или поправка к одной записи?"
@@ -314,7 +325,7 @@ class DiaryLearning:
             raise ProviderError("Дневник", "shared rule unconfirmed")
         return f"Общее правило проверила и добавила. {rule}"
 
-    def correct(self, source, plan, evidence, text):
+    def correct(self, source, origin, plan, evidence, text):
         if not source:
             return FOLLOW_UP
         field, value, index = plan["field"], plan["value"], plan["row"]
@@ -332,18 +343,14 @@ class DiaryLearning:
                 return f"Укажи новое значение для этой записи одним числом в «{unit}»."
             return "Укажи новое значение явно, чтобы я могла его сверить."
         event_id = value_at(target, 11)
-        all_rows = self.bot.sheets.read("'События'!A2:O")
-        active = [row for row in current_events(all_rows) if value_at(row, 11) == event_id]
-        if (not event_id or len(active) != 1 or value_at(active[0], 8) != source
-                or value_at(target, 3) in FINANCIAL_LABELS
+        if (not event_id or value_at(target, 3) in FINANCIAL_LABELS
                 or self.bot.event_writes.pending_event(self.bot.owner, self.bot.sheets.spreadsheet_id, event_id)):
             return "Эта строка относится к связанной записи или уже изменена. Укажи конкретную действующую запись."
         if any(value_at(row, 11) == event_id and row is not target for row in before):
             return "Эта правка затрагивает несколько связанных строк. Уточни, какую запись изменить."
-        _, timing = self.bot.sheets.owner_diary_rows("time_basis")
-        notes = next((value_at(row, 1) for row in timing if value_at(row, 0) == source), "")
-        after = [[value_at(row, i) for i in range(15)] for row in before]
-        chosen = after[int(index) - 1]
+        chosen = [value_at(target, i) for i in range(15)]
+        if chosen[column] == updated:
+            return f"Это значение уже в Дневнике: {value}."
         chosen[column] = updated
         if field == "action":
             catalog = {row[0]: row for row in self.bot.sheets.read("'Действия'!A2:G") if row and row[0]}
@@ -362,21 +369,68 @@ class DiaryLearning:
                 elif old != updated:
                     label = "количества" if field == "quantity" else "длительности в минутах"
                     chosen[2] = f"{chosen[2]} · уточнение {label}: {format(updated, 'g')}"
-        if field == "time":
-            remaining = [mark for mark in str(notes).split("|") if mark and mark != event_id]
-            notes = "|" + "|".join(remaining) + "|" if remaining else ""
-        actual = [row for row in all_rows if value_at(row, 8) == source]
-        if row_fingerprints(actual) != row_fingerprints(after):
-            if row_fingerprints(actual) != row_fingerprints(before):
-                return "Запись изменилась во время проверки. Ответь на её последнее подтверждение."
-            self.bot.sheets.replace_diary_events(source, before, after, notes)
-        verified = [row for row in self.bot.sheets.read("'События'!A2:O") if value_at(row, 8) == source]
-        if row_fingerprints(verified) != row_fingerprints(after):
-            raise ProviderError("Дневник", "feedback correction unconfirmed")
-        if field == "time":
-            _, confirmed_times = self.bot.sheets.owner_diary_rows("time_basis")
-            if not any(value_at(row, 0) == source and value_at(row, 1) == notes for row in confirmed_times):
-                raise ProviderError("Дневник", "feedback time basis unconfirmed")
+        chosen[8] = origin
+        message_time = field != "time" and self.approximate_time(target)
+        if not self.commit_revision(target, chosen, message_time):
+            return "Запись изменилась во время проверки. Ответь на её последнее подтверждение."
         shown = (f"{format(updated, '.15g')} {unit}".rstrip()
                  if field in {"quantity", "duration"} else value)
-        return f"Исправила запись «{value_at(target, 3)}». Новое значение — {shown}."
+        previous = value_at(target, column)
+        if previous != "" and field in {"quantity", "duration"}:
+            previous = f"{previous} {unit}".rstrip()
+        return (f"Исправила запись «{value_at(target, 3)}».\nБыло — {previous or 'пусто'}\nСтало — {shown}\n"
+                "Чтобы отменить, ответь «Отмени поправку» на сообщение с поправкой.")
+
+    def undo(self, source, origin):
+        instruction = "Ответь «Отмени поправку» на сообщение с последней поправкой к этой записи."
+        if not source:
+            return instruction
+        history = self.bot.sheets.read("'События'!A2:O")
+        active = current_events([row for row in history if value_at(row, 8) != origin])
+        target = [row for row in active if value_at(row, 8) == source]
+        if len(target) != 1 or not self.revision_time(source):
+            return instruction
+        target = target[0]
+        event_id = value_at(target, 11)
+        prior = current_events([row for row in history if value_at(row, 11) == event_id
+                                and value_at(row, 8) not in {source, origin}])
+        if (len(prior) != 1 or value_at(target, 3) in FINANCIAL_LABELS
+                or self.bot.event_writes.pending_event(self.bot.owner, self.bot.sheets.spreadsheet_id, event_id)):
+            return instruction
+        restored = [value_at(prior[0], i) for i in range(15)]
+        restored[8] = origin
+        if not self.commit_revision(target, restored, self.approximate_time(prior[0])):
+            return "Запись уже изменилась. Отмена этой поправки не применена."
+        return f"Отменила поправку к записи «{value_at(target, 3)}». Восстановила «{value_at(restored, 2)}»."
+
+    def revision_time(self, source):
+        _, rows = self.bot.sheets.owner_diary_rows("time_basis")
+        return next((row for row in rows if value_at(row, 0) == source and value_at(row, 2) == REVISION_MARKER), None)
+
+    def approximate_time(self, row):
+        source, key = value_at(row, 8), value_at(row, 11)
+        _, rows = self.bot.sheets.owner_diary_rows("time_basis")
+        revision = next((entry for entry in rows if value_at(entry, 0) == source and
+                         value_at(entry, 2) == REVISION_MARKER), None)
+        original = str(key).rsplit("-e", 1)[0]
+        entry = revision or next((entry for entry in rows if value_at(entry, 0) == original), [])
+        return f"|{key}|" in str(value_at(entry, 1))
+
+    def commit_revision(self, target, revised, message_time):
+        before = [value_at(target, i) for i in range(15)]
+        left, right = (TELEGRAM_SOURCE.fullmatch(str(row[8])) for row in (before, revised))
+        if not left or not right or left[1] != right[1] or int(left[2]) >= int(right[2]):
+            return False
+        try:
+            self.bot.sheets.revise_diary_event(before, revised, message_time=message_time)
+        except ProviderError as error:
+            if error.status == "operation rejected (diary conflict)":
+                return False
+            raise
+        history = self.bot.sheets.read("'События'!A2:O")
+        confirmed = [row for row in current_events(history) if value_at(row, 11) == revised[11]]
+        expected_flags = f"|{revised[11]}|" if message_time else ""
+        if (row_fingerprints(confirmed) != row_fingerprints([revised]) or
+                value_at(self.revision_time(revised[8]) or [], 1, None) != expected_flags):
+            raise ProviderError("Дневник", "feedback correction unconfirmed")
+        return True

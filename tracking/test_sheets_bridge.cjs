@@ -195,6 +195,35 @@ test('repairs only the witnessed private source atomically and preserves unrelat
   assert.equal(calls.filter(call => call[0] === 'batch').length, 2);
 });
 
+test('preserves the prior diary version and rejects a conflicting or repeated revision', () => {
+  const before = ['', '', 'Приседание', 'Приседание', 10, 'повт.', '', '', 'tg-7-40', '', '', 'tg-7-40-e1', '', '', ''];
+  const after = [...before];
+  after[4] = 15;
+  after[8] = 'tg-7-41';
+  const data = {"'Входящие'!A2:A": [[before[8]], [after[8]]], "'События'!A2:O": [before]};
+  const {post, calls} = fixture(undefined, data);
+  const request = {operation: 'revise_diary_event', range: "'События'!A:O",
+                   rows: {rows: [before, after], messageTime: true}};
+  assert.deepEqual(post(request), {updated_rows: 1});
+  const writes = calls.filter(call => call[0] === 'batch');
+  assert.equal(writes.length, 1);
+  const [append, mark] = writes[0][1].requests;
+  assert.equal(append.appendCells.rows[0].values[4].userEnteredValue.numberValue, 15);
+  assert.equal(mark.updateCells.start.rowIndex, 2);
+  assert.equal(mark.updateCells.rows[0].values[0].userEnteredValue.stringValue, '|tg-7-40-e1|');
+  assert.equal(before[4], 10);
+  const bad = [...after];
+  bad[8] = 'tg-8-42';
+  assert.deepEqual(post({...request, rows: {rows: [before, bad], messageTime: false}}), {error: 'bad request'});
+  data["'События'!A2:O"] = [before, after];
+  assert.deepEqual(post(request), {updated_rows: 1});
+  const newer = [...after];
+  newer[8] = 'tg-7-42';
+  data["'События'!A2:O"].push(newer);
+  assert.deepEqual(post(request), {error: 'conflict'});
+  assert.equal(calls.filter(call => call[0] === 'batch').length, 1);
+});
+
 test('private diary operations limit the workbook, fields and source names', () => {
   const values = {
     "'Входящие'!A2:D": [['first', 45001, 'test', 'hello'], ['second']],

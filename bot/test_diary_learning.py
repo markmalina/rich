@@ -6,9 +6,11 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import Mock, patch
 
-from .diary_learning import DiaryLearning, FEEDBACK_SCHEMA
-from .ledger import ledger_rows
+from .diary_learning import DiaryLearning, FEEDBACK_SCHEMA, REVISION_MARKER
+from .diary_query import _event_clock_basis
+from .ledger import current_events, ledger_rows
 from .main import Bot
+from .providers import ProviderError
 from .test_tracker import ACTIONS, FakeGoogle, NOW, event
 
 
@@ -22,6 +24,7 @@ class LearningSheet(FakeGoogle):
         super().__init__()
         self.manifest = [["Ручное правило", "Учитывай только выполненное."]]
         self.basis = {}
+        self.revisions = set()
         self.replacements = 0
 
     def read(self, area):
@@ -35,7 +38,8 @@ class LearningSheet(FakeGoogle):
         if source == "manifest":
             return "Манифест", [*([[]] * 6), *self.manifest]
         if source == "time_basis":
-            return "Входящие", [[row[0], self.basis.get(row[0], "")] for row in self.inbox]
+            return "Входящие", [[row[0], self.basis.get(row[0], ""),
+                                 REVISION_MARKER if row[0] in self.revisions else ""] for row in self.inbox]
         if source == "inbox":
             return "Входящие", [[*row[:4], row[5]] for row in self.inbox]
         raise AssertionError(source)
@@ -47,10 +51,15 @@ class LearningSheet(FakeGoogle):
         self.manifest.append([title, rule, operation_id])
         return len(self.manifest) + 6
 
-    def replace_diary_events(self, origin, before, after, fallback):
-        assert [row for row in self.events if row[8] == origin] == before
-        self.events = [row for row in self.events if row[8] != origin] + after
-        self.basis[origin] = fallback
+    def revise_diary_event(self, before, after, *, message_time):
+        active = [row for row in current_events(self.events) if row[11] == before[11]]
+        if active == [after]:
+            return
+        if active != [before]:
+            raise ProviderError("Apps Script", "operation rejected (diary conflict)")
+        self.events.append(after)
+        self.revisions.add(after[8])
+        self.basis[after[8]] = f"|{after[11]}|" if message_time else ""
         self.replacements += 1
 
 
@@ -80,6 +89,9 @@ class DiaryLearningTest(unittest.TestCase):
     def original():
         return {"message_id": 10, "from": {"id": 7}, "text": "Сделала 16 отжиманий"}
 
+    def active_event(self, number=1):
+        return next(row for row in current_events(self.sheets.events) if row[11] == f"tg-7-10-e{number}")
+
     def test_patch_selects_one_linked_row_and_repeats_safely(self):
         self.critic.plan.return_value = decision("record", row=1, field="quantity", value="12", evidence="12 повторений")
         original_neighbor = list(self.sheets.events[1])
@@ -87,8 +99,10 @@ class DiaryLearningTest(unittest.TestCase):
         reply = {"message_id": 22, "from": {"is_bot": True}, "text": "Записала 16"}
         self.assertIn("Исправила запись", self.send("Исправь на 12 повторений", reply=reply))
         self.bot.put("response", None)
+        self.bot.db.execute("UPDATE diary_feedback SET response=NULL WHERE update_id=11")
         self.assertIn("Исправила запись", self.send("Исправь на 12 повторений", reply=reply))
-        self.assertEqual(self.sheets.events[0][2:5], ["12 отжиманий", "Отжимание", 12])
+        self.assertEqual(self.sheets.events[0][4], 16)
+        self.assertEqual(self.active_event()[2:5], ["12 отжиманий", "Отжимание", 12])
         self.assertEqual(self.sheets.events[1], original_neighbor)
         self.assertEqual(self.sheets.replacements, 1)
         self.critic.plan.assert_called_once()
@@ -118,20 +132,47 @@ class DiaryLearningTest(unittest.TestCase):
         self.critic.plan.return_value = decision("record", row=2, field="quantity", value="0,25", evidence="0,25 кг")
         reply = self.send("Исправь на 0,25 кг.", reply=self.original())
         self.assertIn("250 г", reply)
-        self.assertEqual(self.sheets.events[1][4:6], [250, "г"])
+        self.assertEqual(self.active_event(2)[4:6], [250, "г"])
 
     def test_duration_rejects_weight_and_handles_a_single_explicit_hour(self):
         self.critic.plan.return_value = decision("record", row=1, field="duration", value="2", evidence="2")
         self.assertIn("одним числом в «мин»", self.send("Исправь на 2 кг", reply=self.original()))
         self.assertIn("120 мин", self.send("Исправь на 2 часа", number=12, reply=self.original()))
-        self.assertEqual(self.sheets.events[0][6], 120)
+        self.assertEqual(self.active_event()[6], 120)
 
     def test_numeric_patch_asks_about_alternatives_and_accepts_a_bare_number_with_punctuation(self):
         self.critic.plan.return_value = decision("record", row=1, field="quantity", value="11", evidence="11")
         reply = self.send("Исправь на 11 или 12", reply=self.original())
         self.assertIn("Укажи новое значение", reply)
         self.assertIn("11 повт.", self.send("Исправь на 11.", number=12, reply=self.original()))
-        self.assertEqual(self.sheets.events[0][4], 11)
+        self.assertEqual(self.active_event()[4], 11)
+
+    def test_undo_restores_the_prior_value_as_a_new_revision_once(self):
+        self.critic.plan.return_value = decision("record", row=1, field="quantity", value="12", evidence="12")
+        self.assertIn("Было — 16 повт.\nСтало — 12 повт.", self.send("Исправь на 12", reply=self.original()))
+        correction = {"message_id": 11, "from": {"id": 7}, "text": "Исправь на 12"}
+        self.assertIn("Отменила поправку", self.send("Отмени поправку", number=12, reply=correction))
+        self.bot.put("response", None)
+        self.bot.db.execute("UPDATE diary_feedback SET response=NULL WHERE update_id=12")
+        self.assertIn("Отменила поправку", self.send("Отмени поправку", number=12, reply=correction))
+        self.assertEqual(self.active_event()[4], 16)
+        self.assertEqual([row[4] for row in self.sheets.events if row[11] == "tg-7-10-e1"], [16, 12, 16])
+        self.assertIn("на сообщение с последней поправкой", self.send("Отмени поправку", number=13, reply=correction))
+        self.assertEqual(self.sheets.replacements, 2)
+
+    def test_exact_time_and_undo_preserve_time_provenance(self):
+        key = self.active_event()[11]
+        self.sheets.basis["tg-7-10"] = f"|{key}|"
+        self.critic.plan.return_value = decision("record", row=1, field="time", value="06:45", evidence="06:45")
+        self.send("Исправь время на 06:45", reply=self.original())
+        _, rows = self.sheets.owner_diary_rows("time_basis")
+        self.assertEqual(_event_clock_basis(self.active_event(), {row[0]: row for row in rows}), "Время события")
+        self.assertEqual(self.sheets.basis["tg-7-10"], f"|{key}|")
+        correction = {"message_id": 11, "from": {"id": 7}, "text": "Исправь время на 06:45"}
+        self.assertIn("Отменила поправку", self.send("/undo", number=12, reply=correction))
+        _, rows = self.sheets.owner_diary_rows("time_basis")
+        self.assertEqual(_event_clock_basis(self.active_event(), {row[0]: row for row in rows}),
+                         "Время сообщения, время события неизвестно")
 
     def test_shared_activation_uses_only_synthetic_rules_and_examples(self):
         self.critic.plan.return_value = decision("shared", shared_code="intent_is_not_event",
@@ -171,6 +212,6 @@ class DiaryLearningTest(unittest.TestCase):
         with patch.object(self.bot, "save_receipt_file", return_value=audio):
             self.bot.handle(11, message, NOW)
         self.assertIn("Исправила запись", self.telegram.message.call_args.args[1])
-        self.assertEqual(len(self.sheets.events), 2)
-        self.assertEqual(self.sheets.events[0][4], 12)
+        self.assertEqual(len(current_events(self.sheets.events)), 2)
+        self.assertEqual(self.active_event()[4], 12)
         self.model.plan.assert_not_called()
