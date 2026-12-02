@@ -9,7 +9,7 @@ import logging
 import re
 
 from .diary_review import DIARY_REVIEW_ATTEMPTS
-from .ledger import MOSCOW, PLAN_SCHEMA, action_catalog, met_number
+from .ledger import MOSCOW, PLAN_SCHEMA, action_catalog, met_number, strict_object
 from .providers import ProviderError, RecipientUnavailable, TelegramAccessRevoked, TelegramFloodWait, TelegramPollConflict
 from .receipt_table import RECEIPT_PLAN_SCHEMA, plain_receipt, table_for_receipt
 
@@ -19,6 +19,14 @@ REQUEST = re.compile(r"/replay(?:@KatrinMalinBot)?\s+([0-9]{4}-[0-9]{2}-[0-9]{2}
                      re.IGNORECASE | re.DOTALL)
 TITLE = "Учебный разбор · БАЗА без изменений"
 HELP = "Пришли /replay ГГГГ-ММ-ДД ЧЧ:ММ и исходный текст. Для одного фото укажи команду и время в подписи. Время московское."
+
+TEXT_REPLAY_SCHEMA = strict_object({
+    **PLAN_SCHEMA["properties"],
+    "events": {"type": "array", "items": strict_object({
+        **PLAN_SCHEMA["properties"]["events"]["items"]["properties"],
+        "time_source": {"type": ["string", "null"]},
+    })},
+})
 
 
 STAGE_LABELS = {
@@ -102,6 +110,14 @@ def rows_preview(batch, events):
     return "\n".join(lines)
 
 
+def verify_text_time(plan, text):
+    """Keep clock time only when the planner can point to it in the historical text."""
+    for event in plan["events"]:
+        evidence = (event.pop("time_source", None) or "").strip()
+        if event["time"] and (not evidence or evidence not in text):
+            event["time"] = None
+
+
 def preview(bot, message, update_id):
     raw = (message.get("text") or message.get("caption") or "").strip()
     if message.get("replay_interrupted"):
@@ -141,13 +157,15 @@ def preview(bot, message, update_id):
         "previous_question": None, "actions": [[key, *row[1:3]] for key, row in actions.items()],
     }
     revision_context = {}
-    schema = RECEIPT_PLAN_SCHEMA if image else PLAN_SCHEMA
+    schema = RECEIPT_PLAN_SCHEMA if image else TEXT_REPLAY_SCHEMA
     for attempt in range(1, DIARY_REVIEW_ATTEMPTS + 1):
         if bot.allow_model():
             return "Этап: разбор исходного сообщения. Планировщик сейчас недоступен."
         with replay_step("plan"):
             request = {**payload, **revision_context}
             plan = bot.model.plan(instructions, request, schema, image)
+            if not image:
+                verify_text_time(plan, text)
             if plan["decision"] == "query":
                 return "Распознан вопрос к БАЗЕ. Поиск по рабочим записям в учебном режиме отключён."
             if plan["decision"] not in {"record", "clarify", "ignore"}:
