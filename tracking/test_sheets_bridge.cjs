@@ -89,6 +89,28 @@ test('writes as literal data and rejects a write to the header', () => {
   assert.equal(calls[1][4].valueInputOption, 'RAW');
 });
 
+test('appends event rows from column A without table inference or formula interpretation', () => {
+  const {post, calls} = fixture();
+  const rows = [
+    ['02.12.2026', '09:00:00', '=literal', 'Приобретение', 3, 'шт', '', '', 'tg-test-1', '', '',
+      'tg-test-1-e1', 'Покупки', '', ''],
+    ['02.12.2026', '09:00:00', 'Счёт', 'Оплата', -60, 'RUB', '', '', 'tg-test-1', '', '',
+      'tg-test-1-e1', 'Деньги', '', ''],
+  ];
+  assert.deepEqual(post({operation: 'append', range: "'События'!A:O", rows}), {updated_rows: 2});
+  assert.equal(calls.length, 1);
+  const [operation, {requests}, spreadsheet] = calls[0];
+  assert.equal(operation, 'batch');
+  assert.equal(spreadsheet, id);
+  const [{appendCells}] = requests;
+  assert.equal(appendCells.sheetId, 1);
+  assert.equal(appendCells.rows[0].values[0].userEnteredValue.stringValue, '02.12.2026');
+  assert.equal(appendCells.rows[0].values[2].userEnteredValue.stringValue, '=literal');
+  assert.equal(appendCells.rows[1].values[4].userEnteredValue.numberValue, -60);
+  assert.equal(appendCells.rows[1].values[8].userEnteredValue.stringValue, 'tg-test-1');
+  assert.equal(appendCells.rows[1].values.length, 15);
+});
+
 test('adds one Manifest rule, verifies it, and stays idempotent on a repeat', () => {
   const range = "'Манифест'!A7:D50";
   const values = {[range]: [['Existing', 'keep'], [], ['', '', '', '=1+1']]};
@@ -221,6 +243,32 @@ test('preserves the prior diary version and rejects a conflicting or repeated re
   newer[8] = 'tg-7-42';
   data["'События'!A2:O"].push(newer);
   assert.deepEqual(post(request), {error: 'conflict'});
+  assert.equal(calls.filter(call => call[0] === 'batch').length, 1);
+});
+
+test('revises purchase and payment together and rejects incomplete or inconsistent state', () => {
+  const purchase = ['', '', 'Кружки · итог 60 RUB', 'Приобретение', 2, 'шт.', 1, '', 'tg-7-40', '', '', 'tg-7-40-e1', 'Кружки', 'Дом', ''];
+  const payment = ['', '', 'Оплата покупки', 'Оплата', -60, 'RUB', 1, '', 'tg-7-40', '', '', 'tg-7-40-e1', 'Деньги', 'Карта', ''];
+  const revised = [purchase, payment].map(row => [...row]);
+  revised[0][2] = 'Кружки · итог 125.5 RUB';
+  revised[1][4] = -125.5;
+  for (const row of revised) row[8] = 'tg-7-41';
+  const data = {"'Входящие'!A2:A": [['tg-7-40'], ['tg-7-41']], "'События'!A2:O": [payment, purchase]};
+  const {post, calls} = fixture(undefined, data);
+  const request = {operation: 'revise_diary_event', range: "'События'!A:O",
+                   rows: {rows: [purchase, payment, ...revised], messageTime: false}};
+  assert.deepEqual(post(request), {updated_rows: 2});
+  const write = calls.find(call => call[0] === 'batch')[1].requests;
+  assert.equal(write[0].appendCells.rows.length, 2);
+  assert.equal(write[1].updateCells.start.columnIndex, 6);
+  data["'События'!A2:O"].push(...revised);
+  assert.deepEqual(post(request), {updated_rows: 2});
+  data["'События'!A2:O"].pop();
+  assert.deepEqual(post(request), {error: 'conflict'});
+  const bad = [...revised[0]];
+  bad[2] = 'Кружки · итог 125.4 RUB';
+  assert.deepEqual(post({...request, rows: {rows: [purchase, payment, bad, revised[1]], messageTime: false}}),
+                   {error: 'bad request'});
   assert.equal(calls.filter(call => call[0] === 'batch').length, 1);
 });
 

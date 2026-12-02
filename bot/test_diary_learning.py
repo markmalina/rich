@@ -52,14 +52,14 @@ class LearningSheet(FakeGoogle):
         return len(self.manifest) + 6
 
     def revise_diary_event(self, before, after, *, message_time):
-        active = [row for row in current_events(self.events) if row[11] == before[11]]
-        if active == [after]:
+        active = [row for row in current_events(self.events) if row[11] == before[0][11]]
+        if active == list(after):
             return
-        if active != [before]:
+        if active != list(before):
             raise ProviderError("Apps Script", "operation rejected (diary conflict)")
-        self.events.append(after)
-        self.revisions.add(after[8])
-        self.basis[after[8]] = f"|{after[11]}|" if message_time else ""
+        self.events.extend(after)
+        self.revisions.add(after[0][8])
+        self.basis[after[0][8]] = f"|{after[0][11]}|" if message_time else ""
         self.replacements += 1
 
 
@@ -91,6 +91,73 @@ class DiaryLearningTest(unittest.TestCase):
 
     def active_event(self, number=1):
         return next(row for row in current_events(self.sheets.events) if row[11] == f"tg-7-10-e{number}")
+
+    def set_purchase(self):
+        self.sheets.inbox[0][3] = "Купила две кружки за 60 рублей"
+        self.sheets.events, self.sheets.basis["tg-7-10"] = ledger_rows([
+            event("purchase", summary="Кружки", quantity=2, unit="шт.", amount=60, currency="RUB",
+                  account="Дом", payment_account="Карта", party="Магазин"),
+        ], "tg-7-10", NOW, ACTIONS, None)
+        return {"message_id": 10, "from": {"id": 7}, "text": self.sheets.inbox[0][3]}
+
+    def test_purchase_amount_creates_one_paired_revision_and_can_be_undone(self):
+        target = self.set_purchase()
+        self.critic.plan.return_value = decision("record", row=2, field="amount", value="125,50", evidence="125,50")
+        text = "Исправь сумму на 125,50 ₽"
+        self.assertIn("Стало — 125.5 RUB", self.send(text, reply=target))
+        pair = current_events(self.sheets.events)
+        self.assertTrue(pair[0][2].endswith(" · итог 125.5 RUB"))
+        self.assertEqual([row[4] for row in pair], [2, -125.5])
+        self.assertEqual([row[13] for row in pair], ["Дом", "Карта"])
+        self.bot.put("response", None)
+        self.bot.db.execute("UPDATE diary_feedback SET response=NULL WHERE update_id=11")
+        self.assertIn("Стало — 125.5 RUB", self.send(text, reply=target))
+        self.assertEqual(len(self.sheets.events), 4)
+        correction = {"message_id": 11, "from": {"id": 7}, "text": text}
+        self.assertIn("Отменила поправку", self.send("/undo", number=12, reply=correction))
+        self.assertEqual([row[4] for row in current_events(self.sheets.events)], [2, -60])
+        self.assertEqual(len(self.sheets.events), 6)
+
+    def test_purchase_rejects_wrong_currency_implicit_amount_and_extra_precision(self):
+        target = self.set_purchase()
+        for update_id, (text, value) in enumerate((
+            ("Исправь сумму на 125 EUR", "125"),
+            ("Исправь на 125", "125"),
+            ("Исправь сумму на 125,501 ₽", "125,501"),
+            ("Исправь сумму на 0 ₽", "0"),
+        ), 11):
+            with self.subTest(text=text):
+                self.critic.plan.return_value = decision("record", row=2, field="amount", value=value, evidence=value)
+                self.assertIn("Валюта записи — RUB", self.send(text, number=update_id, reply=target))
+        self.assertEqual(len(self.sheets.events), 2)
+
+    def test_purchase_time_changes_both_active_rows(self):
+        target = self.set_purchase()
+        self.critic.plan.return_value = decision("record", row=1, field="time", value="09:30", evidence="09:30")
+        self.assertIn("Стало — 09:30:00", self.send("Исправь время на 09:30", reply=target))
+        self.assertEqual([row[1] for row in current_events(self.sheets.events)], ["09:30:00", "09:30:00"])
+        self.assertEqual(self.sheets.basis["tg-7-11"], "")
+
+    def test_explicit_correction_and_rule_are_reported_separately_and_retry_once(self):
+        self.critic.plan.return_value = decision("record_and_personal", row=1, field="quantity", value="12",
+                                                evidence="12 повторений", title="Отжимания",
+                                                rule="При нескольких подходах записывать каждый отдельно.")
+        text = "Исправь на 12 повторений. Впредь записывай каждый подход отдельно."
+        confirmation = self.send(text, reply=self.original())
+        self.assertIn("Стало — 12 повт.", confirmation)
+        self.assertIn("Сохранила в твоём Манифесте", confirmation)
+        self.bot.put("response", None)
+        self.bot.db.execute("UPDATE diary_feedback SET response=NULL WHERE update_id=11")
+        self.assertEqual(confirmation, self.send(text, reply=self.original()))
+        self.assertEqual(self.sheets.replacements, 1)
+        self.assertEqual(len(self.sheets.manifest), 2)
+
+    def test_ambiguous_record_does_not_apply_the_attached_rule(self):
+        self.critic.plan.return_value = decision("record_and_personal", row=17, field="quantity", value="12",
+                                                evidence="12 повторений", title="Отжимания", rule="Сохранять подходы.")
+        text = "Исправь на 12 повторений. Впредь сохраняй подходы."
+        self.assertIn("Не нашла подтверждённую строку", self.send(text, reply=self.original()))
+        self.assertEqual(len(self.sheets.manifest), 1)
 
     def test_patch_selects_one_linked_row_and_repeats_safely(self):
         self.critic.plan.return_value = decision("record", row=1, field="quantity", value="12", evidence="12 повторений")
