@@ -103,6 +103,36 @@ class DiaryLearningTest(unittest.TestCase):
         self.assertNotIn("rich-feedback", self.bot.diary_instructions()[1])
         self.assertEqual(self.sheets.replacements, 0)
 
+    def test_numeric_patch_rejects_wrong_unit_even_when_the_model_omits_it(self):
+        self.critic.plan.return_value = decision("record", row=1, field="quantity", value="2", evidence="2")
+        examples = ("Исправь на 2 кг", "Исправь на 2кг", "Исправь на 12 кг", "Исправь на 2%", "Исправь на −2")
+        for update_id, text in enumerate(examples, 11):
+            with self.subTest(text=text):
+                reply = self.send(text, number=update_id, reply=self.original())
+                self.assertIn("одним числом в «повт.»", reply)
+        self.assertEqual(self.sheets.events[0][4], 16)
+        self.assertEqual(self.sheets.replacements, 0)
+
+    def test_numeric_patch_converts_compatible_units_and_confirms_stored_value(self):
+        self.sheets.events[1][5] = "г"
+        self.critic.plan.return_value = decision("record", row=2, field="quantity", value="0,25", evidence="0,25 кг")
+        reply = self.send("Исправь на 0,25 кг.", reply=self.original())
+        self.assertIn("250 г", reply)
+        self.assertEqual(self.sheets.events[1][4:6], [250, "г"])
+
+    def test_duration_rejects_weight_and_handles_a_single_explicit_hour(self):
+        self.critic.plan.return_value = decision("record", row=1, field="duration", value="2", evidence="2")
+        self.assertIn("одним числом в «мин»", self.send("Исправь на 2 кг", reply=self.original()))
+        self.assertIn("120 мин", self.send("Исправь на 2 часа", number=12, reply=self.original()))
+        self.assertEqual(self.sheets.events[0][6], 120)
+
+    def test_numeric_patch_asks_about_alternatives_and_accepts_a_bare_number_with_punctuation(self):
+        self.critic.plan.return_value = decision("record", row=1, field="quantity", value="11", evidence="11")
+        reply = self.send("Исправь на 11 или 12", reply=self.original())
+        self.assertIn("Укажи новое значение", reply)
+        self.assertIn("11 повт.", self.send("Исправь на 11.", number=12, reply=self.original()))
+        self.assertEqual(self.sheets.events[0][4], 11)
+
     def test_shared_activation_uses_only_synthetic_rules_and_examples(self):
         self.critic.plan.return_value = decision("shared", shared_code="intent_is_not_event",
                                                 evidence="план отдельный", rule="Закрытая фраза")
