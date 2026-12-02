@@ -341,6 +341,17 @@ class StartupWorkbook:
                 sleep(max(20, getattr(error, "retry_after", 0)))
 
 
+def verify_personal_telegram(telegram):
+    try:
+        return verify_telegram(telegram, MAIN_BOT)
+    except ProviderError as error:
+        if error.provider != "Telegram" or error.status == 429 or not worker.retryable(error):
+            raise
+        logging.warning("Katrin personal startup: temporary Telegram check failure (%s); retrying once", error.status)
+        sleep(20)
+        return verify_telegram(telegram, MAIN_BOT)
+
+
 def run_personal_route(env, mode):
     import fcntl
     import requests
@@ -391,7 +402,7 @@ def run_personal_route(env, mode):
                 saved_bot, pending = saved_startup_cards(database, int(profile), target, int(since), test_text)
                 account = None
                 if pending:
-                    account = verify_telegram(telegram, MAIN_BOT)
+                    account = verify_personal_telegram(telegram)
                     if account["id"] != saved_bot:
                         return "destination_mismatch"
                     progress = worker.LiveProgress(database, telegram)
@@ -411,7 +422,7 @@ def run_personal_route(env, mode):
                     notice("Связь с БАЗОЙ не подтверждена. Сообщение сохранено, обработка приостановлена.")
                     raise
                 if account is None:
-                    account = verify_telegram(telegram, MAIN_BOT)
+                    account = verify_personal_telegram(telegram)
                 model = Model(session, env["OPENAI_API_KEY"], "gpt-5.4-mini", "gpt-transcribe", "ru")
                 bot = worker.Bot(telegram, sheets, model, data, int(profile), typing=telegram.typing,
                                  live_progress=progress or worker.LiveProgress(database, telegram))
