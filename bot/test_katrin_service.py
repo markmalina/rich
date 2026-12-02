@@ -262,6 +262,31 @@ class KatrinServiceTests(unittest.TestCase):
                 verify.assert_not_called()
                 run.assert_not_called()
 
+    def test_personal_startup_retries_temporary_telegram_check_then_polls_once(self):
+        sheets = self.enterContext(patch.object(katrin_service, "ScriptSheets")).return_value
+        sheets.read.side_effect = [[katrin_service.worker.INBOX_HEADERS], [["ID входящего"]], [], [["tg-7-10"]]]
+        sleep = self.enterContext(patch.object(katrin_service, "sleep"))
+        verify = self.enterContext(patch.object(katrin_service, "verify_telegram", side_effect=[
+            ProviderError("Telegram", "connection", transport="ConnectionError"), {"id": 29},
+        ]))
+        run = self.enterContext(patch.object(katrin_service.worker.Bot, "run"))
+        with TemporaryDirectory() as root:
+            self.assertEqual(katrin_service.run_personal_route(personal_env(root), "live"), "stopped")
+        self.assertEqual(verify.call_count, 2)
+        self.assertEqual(verify.call_args_list[0], verify.call_args_list[1])
+        self.assertEqual(sheets.read.call_count, 4)
+        sleep.assert_called_once_with(20)
+        run.assert_called_once()
+
+    def test_personal_telegram_preflight_does_not_retry_access_denial_or_rate_limit(self):
+        for error in (TelegramAccessRevoked(), TelegramPollConflict(), ProviderError("Telegram", 429)):
+            with self.subTest(status=error.status), patch.object(katrin_service, "sleep") as sleep, \
+                    patch.object(katrin_service, "verify_telegram", side_effect=error) as verify:
+                with self.assertRaises(type(error)):
+                    katrin_service.verify_personal_telegram(object())
+                verify.assert_called_once()
+                sleep.assert_not_called()
+
     def test_personal_worker_failure_does_not_repeat_bootstrap_or_processing(self):
         sheets = self.enterContext(patch.object(katrin_service, "ScriptSheets")).return_value
         sheets.read.side_effect = [[katrin_service.worker.INBOX_HEADERS], [["ID входящего"]], [], [["tg-7-10"]]]
