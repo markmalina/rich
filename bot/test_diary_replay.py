@@ -98,6 +98,9 @@ class DiaryReplayTest(unittest.TestCase):
         self.assertEqual(self.critic.plan.call_count, 3)
         for call in self.model.plan.call_args_list[1:]:
             self.assertEqual(call.args[1]["review_feedback"], "Внутренняя диагностическая подсказка.")
+            self.assertEqual(call.args[1]["previous_draft"], {
+                "decision": "record", "events": self.model.plan.return_value["events"],
+            })
         self.telegram.message.assert_called_once()
         text = self.telegram.message.call_args.args[1]
         self.assertIn("учеб", text.lower())
@@ -118,6 +121,8 @@ class DiaryReplayTest(unittest.TestCase):
         ]
         self.submit("/replay 2026-10-13 06:47 Сделал 30 отжиманий, нет, двенадцать.")
         self.assertEqual(self.model.plan.call_count, 2)
+        self.assertNotIn("previous_draft", self.model.plan.call_args_list[0].args[1])
+        self.assertEqual(self.model.plan.call_args.args[1]["previous_draft"]["events"], [discarded])
         self.assertEqual(self.critic.plan.call_count, 2)
         self.assertEqual(self.critic.plan.call_args.args[1]["planned_rows"][0]["quantity"], 12)
         self.telegram.message.assert_called_once()
