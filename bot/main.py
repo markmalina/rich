@@ -258,6 +258,7 @@ class Bot:
         self.voice_check = None
         self.operations = None
         self.personal_health = None
+        self.personal_snapshot = None
         self.rx_acceptance = None
         self.ai_quota = None
         self.rules = None
@@ -358,6 +359,8 @@ class Bot:
                         self.operations.run_daily(dt.datetime.now(MOSCOW))
                     except (OSError, sqlite3.Error, RuntimeError) as error:
                         logging.warning("Локальная резервная копия RX: %s", type(error).__name__)
+                if self.personal_snapshot is not None:
+                    self.personal_snapshot.run_daily(dt.datetime.now(MOSCOW))
                 offset = self.get("offset", 0)
                 self.reconcile_inbox(offset)
                 self.reconcile_events(offset)
@@ -1136,6 +1139,10 @@ class Bot:
                     status = "Telegram подключён. Читаю «БАЗУ», заголовки совпадают со схемой Rich."
             if self.personal_health is not None:
                 status += "\n" + self.personal_health.summary(self.db)
+            if self.personal_snapshot is not None:
+                date = self.personal_snapshot.date
+                backup = date.strftime("%d.%m.%Y") if date else "ожидаю проверку"
+                status += f"\nЛокальный снимок на томе — {backup}."
             self.telegram.message(chat, status)
             return
         if self.sheets is None:
