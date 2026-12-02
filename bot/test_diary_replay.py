@@ -65,6 +65,7 @@ class DiaryReplayTest(unittest.TestCase):
         self.assertNotIn(self.source, "\n".join(self.bot.db.iterdump()))
 
     def test_owner_text_uses_historical_clock_rules_and_review_without_journaling(self):
+        self.critic.plan.return_value = {"verdict": "accept", "feedback": ""}
         self.submit("/replay 2026-10-13 06:47\n" + self.source)
         self.model.plan.assert_called_once()
         rules, request = self.model.plan.call_args.args[:2]
@@ -85,18 +86,22 @@ class DiaryReplayTest(unittest.TestCase):
         self.assertNotIn("Действующее правило Rich.", review_instructions)
         candidate = self.critic.plan.call_args.args[1]
         self.assertEqual(candidate["text"], self.source)
-        self.assertEqual(candidate["proposed_reply"], "")
+        self.assertNotIn("proposed_reply", candidate)
+        self.assertEqual(candidate["phase"], "replay_facts")
         self.assertIs(candidate["replay"], True)
         row = candidate["planned_rows"][0]
         self.assertEqual((row["quantity"], row["unit"]), (13, "повт."))
         self.assertEqual((row["date"], row["time"]), ("13.10.2026", None))
         self.assertTrue(row["time_defaulted"])
-        self.assertIn("source_excerpt", self.critic.plan.call_args.args[2]["properties"])
+        review_fields = self.critic.plan.call_args.args[2]["properties"]
+        self.assertIn("source_excerpt", review_fields)
+        self.assertNotIn("reply", review_fields)
+        self.assertNotIn("status", review_fields["issue"]["enum"])
         self.telegram.message.assert_called_once()
         chat, result = self.telegram.message.call_args.args[:2]
         self.assertEqual(chat, 7)
         self.assertIn("учеб", result.lower())
-        self.assertIn("Проект ответа для обычной записи\n«Записала 13 отжиманий.»", result)
+        self.assertIn("Проект ответа для обычной записи\n«Записала в Дневник.\nОтжимание · 13 повт.»", result)
         self.assertIn("Предложенные строки\n", result)
         self.assertIn("Отжимание", result.split("Предложенные строки", 1)[1])
         self.assertIn("06:47:00 (время сообщения)", result)

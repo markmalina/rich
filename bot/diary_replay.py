@@ -10,7 +10,8 @@ import logging
 import re
 
 from .diary_review import DIARY_REVIEW_ATTEMPTS
-from .ledger import (EVENT_FIELDS, MOSCOW, PLAN_SCHEMA, action_catalog, single_rub_receipt_total, strict_object,
+from .ledger import (EVENT_FIELDS, MOSCOW, PAYMENT_ACTION, PLAN_SCHEMA, PURCHASE_ACTION, action_catalog,
+                     single_rub_receipt_total, strict_object,
                      technical_purchase_events)
 from .providers import ProviderError, RecipientUnavailable, TelegramAccessRevoked, TelegramFloodWait, TelegramPollConflict
 from .receipt_table import RECEIPT_PLAN_SCHEMA, plain_receipt, table_for_receipt
@@ -137,6 +138,24 @@ def rows_preview(batch, events):
             details.append(f"{duration} мин")
         lines.append(" · ".join(details))
     return "\n".join(lines)
+
+
+def replay_confirmation(rows):
+    lines = []
+    for row in rows:
+        summary, action, quantity, unit = row[2:6]
+        if action == PAYMENT_ACTION:
+            amount = format(Decimal(str(-quantity)), "f").replace(".", ",")
+            line = f"Оплата: {amount} {'₽' if unit == 'RUB' else unit}"
+        else:
+            if action == PURCHASE_ACTION:
+                summary = summary.rsplit(" · итог ", 1)[0]
+            detail = summary if summary != action else ""
+            if not detail and quantity != "":
+                detail = f"{quantity} {unit}".strip()
+            line = f"{action} · {detail}" if detail else action
+        lines.append(line.rstrip(". ") + ".")
+    return "\n".join(["Записала в Дневник.", *lines])[:3500]
 
 
 def verify_text_time(plan, text):
@@ -312,8 +331,7 @@ def preview(bot, message, update_id):
                 actions, None, revision)
             table = table_for_receipt(plan, decision, batch) if image else None
             if batch and not image:
-                # The reviewer can write the response directly from checked rows.
-                draft = ""
+                draft = replay_confirmation(batch.rows)
         if bot.allow_model():
             return "Этап: независимая сверка черновика. Проверяющая модель сейчас недоступна."
         public_issues = []

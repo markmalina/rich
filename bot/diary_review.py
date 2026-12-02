@@ -45,6 +45,13 @@ REPLAY_REVIEW_SCHEMA = strict_object({
     "revised_field": {"type": "string", "enum": ["none", *REPLAY_REVIEW_FIELDS]},
     "source_excerpt": {"type": ["string", "null"]},
 })
+REPLAY_FACT_SCHEMA = strict_object({
+    **{key: rule for key, rule in REPLAY_REVIEW_SCHEMA["properties"].items() if key != "reply"},
+    "issue": {"type": "string", "enum": ["none", *(
+        key for key in PUBLIC_REVIEW_ISSUES if key not in {"wording", "status"}
+    )]},
+    "revised_field": {"type": "string", "enum": ["none", *(key for key in REPLAY_REVIEW_FIELDS if key != "reply")]},
+})
 
 
 def replay_issue(candidate, request):
@@ -156,15 +163,17 @@ class DiaryReviewer:
                 return draft, ""
             return "", self.feedback(checked, on_revision, "source")
         technical_duration = technical_purchase_events(batch.origin, plan["events"]) if replay and batch else ()
-        rows = self.describe(batch.rows, actions, batch.fallback, technical_duration,
-                             text_replay=replay and not image) if batch else []
+        text_replay = replay and not image
+        rows = self.describe(batch.rows, actions, batch.fallback, technical_duration, text_replay=text_replay) if batch else []
+        facts_only = text_replay and bool(rows)
         candidate = self.check(rules, {
-            **source, "phase": "before_write", "decision": decision, "proposed_reply": draft,
+            **source, "phase": "replay_facts" if facts_only else "before_write", "decision": decision,
             "planned_rows": rows,
             "proposed_receipt_table": receipt_table,
+            **({} if facts_only else {"proposed_reply": draft}),
             **({"replay": True} if replay else {}),
         }, image=image)
-        reply = candidate["reply"].strip()
+        reply = draft if facts_only else candidate["reply"].strip()
         if candidate["verdict"] == "accept" and 0 < len(reply) <= 3600:
             return reply, ""
         return "", self.feedback(candidate, on_revision, "action" if decision == "record" else "wording",
@@ -216,11 +225,14 @@ class DiaryReviewer:
             instructions = UNCONFIRMED_REVIEW
             payload = {key: value for key, value in payload.items()
                        if key in {"phase", "unconfirmed_answer", "proposed_reply", "telegram_text"}}
-        schema = REPLAY_REVIEW_SCHEMA if payload.get("replay") else REVIEW_SCHEMA
+        schema = REVIEW_SCHEMA
+        if payload.get("replay"):
+            schema = REPLAY_FACT_SCHEMA if payload.get("phase") == "replay_facts" else REPLAY_REVIEW_SCHEMA
         answer = self.model.plan(instructions, payload, schema, image) if image else self.model.plan(
             instructions, payload, schema
         )
-        if (answer.get("verdict") not in {"accept", "revise"} or not isinstance(answer.get("reply"), str)
+        if (answer.get("verdict") not in {"accept", "revise"}
+                or (schema is not REPLAY_FACT_SCHEMA and not isinstance(answer.get("reply"), str))
                 or not isinstance(answer.get("feedback"), str)):
             raise ProviderError("OpenAI", "invalid review")
         return answer
