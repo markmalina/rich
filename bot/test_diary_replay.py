@@ -241,6 +241,18 @@ class DiaryReplayTest(unittest.TestCase):
         self.assertNotIn("private upstream detail", "\n".join(logs.output))
         self.assertNotIn("private upstream detail", self.telegram.message.call_args.args[1])
 
+    def test_known_acquisition_and_unknown_portion_reach_independent_review(self):
+        self.model.plan.return_value = plan("record", events=[
+            event("acquisition", summary="Купила орехи", quantity=300, unit="г", resource="Орехи"),
+            event("fact", action="Завтрак", summary="Съела часть, масса пустого пакета неизвестна",
+                  resource="Орехи"),
+        ])
+        self.submit("/replay 2026-10-13 06:47 Купила 300 г орехов, поела, остаток 225 г вместе с пакетом.")
+        rows = self.critic.plan.call_args.args[1]["planned_rows"]
+        self.assertEqual([(row["action"], row["quantity"]) for row in rows],
+                         [("Приобретение", 300), ("Завтрак", "")])
+        self.assertIn("масса пустого пакета неизвестна", self.telegram.message.call_args.args[1])
+
     def test_purchase_preview_distinguishes_technical_and_reported_minutes(self):
         purchase = event("purchase", summary="Купила воду", resource="Вода", amount=37, currency="RUB")
         self.model.plan.return_value = plan("record", events=[purchase, {**purchase, "duration": 1}])
