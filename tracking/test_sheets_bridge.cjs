@@ -224,6 +224,32 @@ test('preserves the prior diary version and rejects a conflicting or repeated re
   assert.equal(calls.filter(call => call[0] === 'batch').length, 1);
 });
 
+test('revises purchase and payment together and rejects incomplete or inconsistent state', () => {
+  const purchase = ['', '', 'Кружки · итог 60 RUB', 'Приобретение', 2, 'шт.', 1, '', 'tg-7-40', '', '', 'tg-7-40-e1', 'Кружки', 'Дом', ''];
+  const payment = ['', '', 'Оплата покупки', 'Оплата', -60, 'RUB', 1, '', 'tg-7-40', '', '', 'tg-7-40-e1', 'Деньги', 'Карта', ''];
+  const revised = [purchase, payment].map(row => [...row]);
+  revised[0][2] = 'Кружки · итог 125.5 RUB';
+  revised[1][4] = -125.5;
+  for (const row of revised) row[8] = 'tg-7-41';
+  const data = {"'Входящие'!A2:A": [['tg-7-40'], ['tg-7-41']], "'События'!A2:O": [payment, purchase]};
+  const {post, calls} = fixture(undefined, data);
+  const request = {operation: 'revise_diary_event', range: "'События'!A:O",
+                   rows: {rows: [purchase, payment, ...revised], messageTime: false}};
+  assert.deepEqual(post(request), {updated_rows: 2});
+  const write = calls.find(call => call[0] === 'batch')[1].requests;
+  assert.equal(write[0].appendCells.rows.length, 2);
+  assert.equal(write[1].updateCells.start.columnIndex, 6);
+  data["'События'!A2:O"].push(...revised);
+  assert.deepEqual(post(request), {updated_rows: 2});
+  data["'События'!A2:O"].pop();
+  assert.deepEqual(post(request), {error: 'conflict'});
+  const bad = [...revised[0]];
+  bad[2] = 'Кружки · итог 125.4 RUB';
+  assert.deepEqual(post({...request, rows: {rows: [purchase, payment, bad, revised[1]], messageTime: false}}),
+                   {error: 'bad request'});
+  assert.equal(calls.filter(call => call[0] === 'batch').length, 1);
+});
+
 test('private diary operations limit the workbook, fields and source names', () => {
   const values = {
     "'Входящие'!A2:D": [['first', 45001, 'test', 'hello'], ['second']],

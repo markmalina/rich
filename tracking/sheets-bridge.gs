@@ -235,32 +235,57 @@ function rxReplaceDiaryEvents_(spreadsheet, payload) {
 }
 
 function rxReviseDiaryEvent_(spreadsheet, payload) {
-  if (!payload || !rxRows_(payload.rows, 15, 2) || payload.rows.length !== 2 ||
+  if (!payload || !rxRows_(payload.rows, 15, 4) || ![2, 4].includes(payload.rows.length) ||
       typeof payload.messageTime !== 'boolean') return {error: 'bad request'};
-  const [before, after] = payload.rows;
+  const width = payload.rows.length / 2;
+  const before = payload.rows.slice(0, width);
+  const after = payload.rows.slice(width);
+  const previousRow = before[0];
+  const nextRow = after[0];
   const sourcePattern = /^tg-([0-9]{1,37})-([1-9][0-9]{0,15})$/;
   const eventPattern = /^tg-([0-9]{1,37})-([1-9][0-9]{0,15})-e[0-9]{1,3}$/;
-  const previous = sourcePattern.exec(before[8]);
-  const next = sourcePattern.exec(after[8]);
-  const event = eventPattern.exec(before[11]);
+  const previous = sourcePattern.exec(previousRow[8]);
+  const next = sourcePattern.exec(nextRow[8]);
+  const event = eventPattern.exec(previousRow[11]);
   const newer = (left, right) => left.length > right.length || (left.length === right.length && left > right);
-  if (!previous || !next || !event || before[11] !== after[11] || previous[1] !== event[1] ||
+  if (!previous || !next || !event || previousRow[11] !== nextRow[11] || previous[1] !== event[1] ||
       next[1] !== event[1] || !newer(next[2], previous[2]) || newer(event[2], previous[2])) {
     return {error: 'bad request'};
+  }
+  if (width === 2) {
+    const validPair = rows => {
+      const [purchase, payment] = rows;
+      return purchase[3] === 'Приобретение' && payment[3] === 'Оплата' &&
+        [0, 1, 8, 11].every(i => purchase[i] === payment[i]) &&
+        typeof purchase[4] === 'number' && purchase[4] > 0 &&
+        typeof payment[4] === 'number' && payment[4] < 0 && /^[A-Z]{3}$/.test(payment[5]) &&
+        payment[12] === 'Деньги';
+    };
+    const total = ([purchase, payment]) => {
+      const ending = / · итог ([0-9]+(?:[.,][0-9]+)?) ([A-Z]{3})$/.exec(purchase[2]);
+      return ending && ending[2] === payment[5] && Number(ending[1].replace(',', '.')) === -payment[4];
+    };
+    if (![before, after].every(validPair) || before[1][2] !== after[1][2] || before[1][5] !== after[1][5] ||
+        (before[1][4] !== after[1][4] && ![before, after].every(total)) ||
+        before.some((row, i) => row.some((value, j) => ![0, 1, 2, 4, 8].includes(j) && value !== after[i][j]))) {
+      return {error: 'bad request'};
+    }
   }
   const get = range => Sheets.Spreadsheets.Values.get(spreadsheet, range, {
     valueRenderOption: 'UNFORMATTED_VALUE'
   }).values || [];
-  const corrections = get("'Входящие'!A2:A").flatMap((row, i) => row[0] === after[8] ? [i + 1] : []);
+  const corrections = get("'Входящие'!A2:A").flatMap((row, i) => row[0] === nextRow[8] ? [i + 1] : []);
   if (corrections.length !== 1) return {error: 'conflict'};
   const [inboxIndex] = corrections;
   const rows = get("'События'!A2:O");
   const identical = (stored, expected) => expected.every((value, i) => value === (stored[i] ?? ''));
+  const matches = (stored, expected) => stored.length === expected.length &&
+    expected.every(row => stored.filter(actual => identical(actual, row)).length === 1);
   let latest = [];
   let latestId = '0';
   for (const row of rows) {
-    if (row[8] === after[8] && !identical(row, after)) return {error: 'conflict'};
-    if (row[11] !== after[11]) continue;
+    if (row[8] === nextRow[8] && !after.some(expected => identical(row, expected))) return {error: 'conflict'};
+    if (row[11] !== nextRow[11]) continue;
     const source = sourcePattern.exec(row[8]);
     if (!source || source[1] !== event[1]) return {error: 'conflict'};
     if (newer(source[2], latestId)) {
@@ -270,25 +295,25 @@ function rxReviseDiaryEvent_(spreadsheet, payload) {
       latest.push(row);
     }
   }
-  if (latest.length !== 1) return {error: 'conflict'};
-  if (identical(latest[0], after)) return {updated_rows: 1};
-  if (!identical(latest[0], before)) return {error: 'conflict'};
+  if (matches(latest, after)) return {updated_rows: width};
+  if (!matches(latest, before) || latestId !== previous[2]) return {error: 'conflict'};
   const {sheets} = Sheets.Spreadsheets.get(spreadsheet, {fields: 'sheets(properties(sheetId,title))'});
   const ids = new Map((sheets || []).map(({properties}) => [properties.title, properties.sheetId]));
   if (!ids.has('События') || !ids.has('Входящие')) return {error: 'conflict'};
   const cell = value => value === '' ? {} : {userEnteredValue: {
     [typeof value === 'number' ? 'numberValue' : typeof value === 'boolean' ? 'boolValue' : 'stringValue']: value
   }};
-  const flags = [payload.messageTime ? '|' + after[11] + '|' : '', 'Версия поправки Дневника'];
+  const flags = [payload.messageTime ? '|' + nextRow[11] + '|' : '', 'Версия поправки Дневника'];
   const requests = [
-    {appendCells: {sheetId: ids.get('События'), rows: [{values: after.map(cell)}], fields: 'userEnteredValue'}},
+    {appendCells: {sheetId: ids.get('События'), rows: after.map(row => ({values: row.map(cell)})),
+      fields: 'userEnteredValue'}},
     {updateCells: {
       start: {sheetId: ids.get('Входящие'), rowIndex: inboxIndex, columnIndex: 6},
       rows: [{values: flags.map(cell)}], fields: 'userEnteredValue'
     }},
   ];
   Sheets.Spreadsheets.batchUpdate({requests}, spreadsheet);
-  return {updated_rows: 1};
+  return {updated_rows: width};
 }
 
 function rxRows_(rows, columns, maximum) {

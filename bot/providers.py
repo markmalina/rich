@@ -433,8 +433,8 @@ class ScriptSheets:
 
     def revise_diary_event(self, before, after, *, message_time):
         result = self.call("revise_diary_event", "'События'!A:O",
-                           {"rows": [before, after], "messageTime": message_time})
-        if result.get("updated_rows") != 1:
+                           {"rows": [*before, *after], "messageTime": message_time})
+        if result.get("updated_rows") != len(after):
             raise ProviderError("Apps Script", "diary revision not confirmed")
 
 

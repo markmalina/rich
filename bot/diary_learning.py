@@ -13,7 +13,8 @@ import sqlite3
 from contextlib import closing
 
 from .event_write import row_fingerprints
-from .ledger import (FINANCIAL_LABELS, TELEGRAM_SOURCE, Clarification, current_events, strict_object, value_at)
+from .ledger import (FINANCIAL_LABELS, PAYMENT_ACTION, PURCHASE_ACTION, TELEGRAM_SOURCE,
+                     Clarification, current_events, strict_object, value_at)
 from .providers import ProviderError
 
 
@@ -40,6 +41,10 @@ MEASURES = {
     ("штука", "1"): "шт штука штуки штук",
     ("порция", "1"): "порция порции порций",
     ("бутылка", "1"): "бутылка бутылки бутылок",
+    ("RUB", "1"): "rub руб рубль рубля рублей ₽",
+    ("BYN", "1"): "byn",
+    ("USD", "1"): "usd доллар доллара долларов $",
+    ("EUR", "1"): "eur евро €",
 }
 MEASURE_UNITS = {alias: key for key, aliases in MEASURES.items() for alias in aliases.split()}
 AFTER_VALUE = {"и", "а", "но", "это", "пожалуйста", "точнее", "вместо", "в", "на", "за"}
@@ -85,10 +90,11 @@ SHARED_RULES = {
     ),
 }
 
-PATCH_TYPES = {"quantity", "duration", "date", "time", "description", "action"}
+PATCH_TYPES = {"quantity", "duration", "date", "time", "description", "action", "amount"}
+RECORD_ROUTES = {"record", "record_and_personal", "record_and_shared"}
 
 FEEDBACK_SCHEMA = strict_object({
-    "route": {"type": "string", "enum": ["record", "personal", "shared", "clarify", "ignore"]},
+    "route": {"type": "string", "enum": [*sorted(RECORD_ROUTES), "personal", "shared", "clarify", "ignore"]},
     "row": {"type": ["number", "null"]},
     "field": {"type": "string", "enum": ["none", *sorted(PATCH_TYPES)]},
     "value": {"type": ["string", "null"]},
@@ -119,7 +125,7 @@ def rule_text(value, limit):
     return cleaned if 0 < len(cleaned) <= limit else ""
 
 
-def numeric_patch(value, evidence, text, unit):
+def numeric_patch(value, evidence, text, unit, *, require_unit=False):
     if not NUMERIC_VALUE.fullmatch(value):
         raise ValueError("unconfirmed number")
     numeric = Decimal(value.translate(NUMBER_MARKS))
@@ -140,6 +146,8 @@ def numeric_patch(value, evidence, text, unit):
             or re.search(r"[0-9]\s*[-–—]\s*$", before)):
         raise ValueError("ambiguous number")
     suffix = AFTER_NUMBER.match(after)
+    if require_unit and (not suffix or suffix[1].casefold() in AFTER_VALUE):
+        raise ValueError("unconfirmed unit")
     if suffix:
         spoken = suffix[1].casefold()
         if spoken not in AFTER_VALUE:
@@ -174,6 +182,19 @@ def normalized_patch(field, value, evidence, text, unit):
                for hour, minute, second in CLOCK.findall(evidence)):
         raise ValueError("unconfirmed clock")
     return time.strftime("%H:%M:%S"), 1
+
+
+def purchase_pair(rows):
+    if len(rows) != 2 or {value_at(row, 3) for row in rows} != {PURCHASE_ACTION, PAYMENT_ACTION}:
+        return None
+    purchase, payment = sorted(rows, key=lambda row: row[3] != PURCHASE_ACTION)
+    if (any(value_at(purchase, column) != value_at(payment, column) for column in (0, 1, 8, 11))
+            or type(value_at(purchase, 4)) not in (int, float) or not math.isfinite(purchase[4]) or purchase[4] <= 0
+            or type(value_at(payment, 4)) not in (int, float) or not math.isfinite(payment[4])
+            or payment[4] >= 0 or not re.fullmatch(r"[A-Z]{3}", str(value_at(payment, 5)))
+            or value_at(payment, 12) != "Деньги"):
+        return None
+    return purchase, payment
 
 
 class DiaryLearning:
@@ -272,7 +293,7 @@ class DiaryLearning:
                 }, FEEDBACK_SCHEMA)
                 if plan["route"] == "ignore" and not marked:
                     return None
-                if plan["route"] == "record":
+                if plan["route"] in RECORD_ROUTES:
                     plan["snapshot"] = snapshot
             with self.bot.db:
                 self.bot.db.execute("INSERT INTO diary_feedback VALUES (?, ?, ?, NULL)",
@@ -309,8 +330,15 @@ class DiaryLearning:
         evidence = (plan.get("evidence") or "").strip()
         if route in {"clarify", "ignore"} or not evidence or evidence not in text:
             return compact(plan.get("question"), 240) or FOLLOW_UP
-        if route == "record":
-            return self.correct(source, origin, plan, evidence, text)
+        if route in RECORD_ROUTES:
+            if route != "record" and not FUTURE_RULE.search(text):
+                return "Уточни, это поправка к одной записи или также правило на будущее?"
+            response = self.correct(source, origin, plan, evidence, text)
+            if route == "record" or not response.startswith(("Исправила запись", "Это значение уже в Дневнике")):
+                return response
+            rule_result = (self.save_personal(update_id, plan) if route == "record_and_personal"
+                           else self.learn_shared(source, plan))
+            return f"{response}\n\n{rule_result}"
         if route == "personal":
             if not FUTURE_RULE.search(text):
                 return "Это правило для будущих сообщений или поправка к одной записи?"
@@ -365,6 +393,15 @@ class DiaryLearning:
         if index > len(before):
             return "Не нашла подтверждённую строку для этой поправки. " + FOLLOW_UP
         target = before[int(index) - 1]
+        event_id = value_at(target, 11)
+        if (not event_id
+                or self.bot.event_writes.pending_event(self.bot.owner, self.bot.sheets.spreadsheet_id, event_id)):
+            return "Предыдущая версия ещё сверяется. Дождись подтверждения и отправь поправку снова."
+        linked = [row for row in before if value_at(row, 11) == event_id]
+        if pair := purchase_pair(linked):
+            return self.correct_purchase(origin, pair, field, value, evidence, text, target[3])
+        if len(linked) != 1 or target[3] in FINANCIAL_LABELS or field == "amount":
+            return "Эта правка требует однозначной записи или подтверждённой пары покупки и оплаты."
         unit = "мин" if field == "duration" else value_at(target, 5)
         try:
             updated, column = normalized_patch(field, value, evidence, text, unit)
@@ -372,12 +409,6 @@ class DiaryLearning:
             if field in {"quantity", "duration"} and unit:
                 return f"Укажи новое значение для этой записи одним числом в «{unit}»."
             return "Укажи новое значение явно, чтобы я могла его сверить."
-        event_id = value_at(target, 11)
-        if (not event_id or value_at(target, 3) in FINANCIAL_LABELS
-                or self.bot.event_writes.pending_event(self.bot.owner, self.bot.sheets.spreadsheet_id, event_id)):
-            return "Эта строка относится к связанной записи или уже изменена. Укажи конкретную действующую запись."
-        if any(value_at(row, 11) == event_id and row is not target for row in before):
-            return "Эта правка затрагивает несколько связанных строк. Уточни, какую запись изменить."
         chosen = [value_at(target, i) for i in range(15)]
         if chosen[column] == updated:
             return f"Это значение уже в Дневнике: {value}."
@@ -401,7 +432,7 @@ class DiaryLearning:
                     chosen[2] = f"{chosen[2]} · уточнение {label}: {format(updated, 'g')}"
         chosen[8] = origin
         message_time = field != "time" and self.approximate_time(target)
-        if not self.commit_revision(target, chosen, message_time):
+        if not self.commit_revision([target], [chosen], message_time):
             return "Запись изменилась во время проверки. Ответь на её последнее подтверждение."
         shown = (f"{format(updated, '.15g')} {unit}".rstrip()
                  if field in {"quantity", "duration"} else value)
@@ -411,6 +442,61 @@ class DiaryLearning:
         return (f"Исправила запись «{value_at(target, 3)}».\nБыло — {previous or 'пусто'}\nСтало — {shown}\n"
                 "Чтобы отменить, ответь «Отмени поправку» на сообщение с поправкой.")
 
+    def correct_purchase(self, origin, pair, field, value, evidence, text, target_action):
+        purchase, payment = pair
+        chosen = [[value_at(row, i) for i in range(15)] for row in pair]
+        currency = payment[5]
+        shown_unit = ""
+        try:
+            if field == "amount" and target_action == PAYMENT_ACTION:
+                previous = -payment[4]
+                named_amount = re.search(r"\b(?:сумм|итог|оплат|списан)\w*\b", text, re.IGNORECASE)
+                updated = numeric_patch(value, evidence, text, currency, require_unit=not named_amount)
+                money = Decimal(str(updated))
+                precision = Decimal("0.01") if currency in {"BYN", "EUR", "RUB", "USD"} else Decimal("0.001")
+                supplied = Decimal(value.translate(NUMBER_MARKS))
+                if money <= 0 or money >= 10**12 or supplied != money.quantize(precision):
+                    raise ValueError("invalid amount")
+                summary, sep, old_total = str(purchase[2]).rpartition(" · итог ")
+                if not sep or not old_total.endswith(f" {currency}"):
+                    raise ValueError("unrecognized total")
+                stated_amount = old_total.removesuffix(f" {currency}").translate(NUMBER_MARKS)
+                if (not NUMERIC_VALUE.fullmatch(stated_amount)
+                        or Decimal(stated_amount) != Decimal(str(previous))):
+                    raise ValueError("inconsistent old total")
+                chosen[0][2] = f"{summary} · итог {format(money, 'f')} {currency}"
+                chosen[1][4] = -updated
+                shown_unit = currency
+            elif field in {"date", "time"}:
+                updated, column = normalized_patch(field, value, evidence, text, "")
+                previous = purchase[column]
+                for row in chosen:
+                    row[column] = updated
+            elif field == "quantity" and target_action == PURCHASE_ACTION:
+                shown_unit = purchase[5]
+                previous = purchase[4]
+                updated = numeric_patch(value, evidence, text, shown_unit)
+                if updated <= 0:
+                    raise ValueError("invalid quantity")
+                chosen[0][4] = updated
+            else:
+                return "Для покупки можно уточнить сумму оплаты, количество покупки, дату или время."
+        except ValueError:
+            return f"Уточни значение для покупки и оплаты. Валюта записи — {currency}."
+        if previous == updated:
+            return "Это значение уже в Дневнике."
+        for row in chosen:
+            row[8] = origin
+        if not self.commit_revision(pair, chosen, field != "time" and self.approximate_time(purchase)):
+            return "Покупка изменилась во время проверки. Ответь на её последнее подтверждение."
+
+        def display(item):
+            number = format(item, ".15g") if type(item) in (int, float) else item
+            return f"{number} {shown_unit}".rstrip()
+
+        return (f"Исправила запись покупки и оплаты.\nБыло — {display(previous)}\nСтало — {display(updated)}\n"
+                "Чтобы отменить, ответь «Отмени поправку» на сообщение с поправкой.")
+
     def undo(self, source, origin):
         instruction = "Ответь «Отмени поправку» на сообщение с последней поправкой к этой записи."
         if not source:
@@ -418,20 +504,22 @@ class DiaryLearning:
         history = self.bot.sheets.read("'События'!A2:O")
         active = current_events([row for row in history if value_at(row, 8) != origin])
         target = [row for row in active if value_at(row, 8) == source]
-        if len(target) != 1 or not self.revision_time(source):
+        if not target or not self.revision_time(source):
             return instruction
-        target = target[0]
-        event_id = value_at(target, 11)
+        event_id = value_at(target[0], 11)
         prior = current_events([row for row in history if value_at(row, 11) == event_id
                                 and value_at(row, 8) not in {source, origin}])
-        if (len(prior) != 1 or value_at(target, 3) in FINANCIAL_LABELS
+        pair = purchase_pair(target)
+        restorable = purchase_pair(prior) if pair else tuple(prior) if len(target) == len(prior) == 1 else None
+        if (not restorable or (not pair and value_at(target[0], 3) in FINANCIAL_LABELS)
                 or self.bot.event_writes.pending_event(self.bot.owner, self.bot.sheets.spreadsheet_id, event_id)):
             return instruction
-        restored = [value_at(prior[0], i) for i in range(15)]
-        restored[8] = origin
-        if not self.commit_revision(target, restored, self.approximate_time(prior[0])):
+        restored = [[value_at(row, i) for i in range(15)] for row in restorable]
+        for row in restored:
+            row[8] = origin
+        if not self.commit_revision(pair or target, restored, self.approximate_time(restorable[0])):
             return "Запись уже изменилась. Отмена этой поправки не применена."
-        return f"Отменила поправку к записи «{value_at(target, 3)}». Восстановила «{value_at(restored, 2)}»."
+        return f"Отменила поправку к записи «{value_at(target[0], 3)}». Восстановила «{value_at(restored[0], 2)}»."
 
     def revision_time(self, source):
         _, rows = self.bot.sheets.owner_diary_rows("time_basis")
@@ -447,8 +535,8 @@ class DiaryLearning:
         return f"|{key}|" in str(value_at(entry, 1))
 
     def commit_revision(self, target, revised, message_time):
-        before = [value_at(target, i) for i in range(15)]
-        left, right = (TELEGRAM_SOURCE.fullmatch(str(row[8])) for row in (before, revised))
+        before = [[value_at(row, i) for i in range(15)] for row in target]
+        left, right = (TELEGRAM_SOURCE.fullmatch(str(rows[0][8])) for rows in (before, revised))
         if not left or not right or left[1] != right[1] or int(left[2]) >= int(right[2]):
             return False
         try:
@@ -458,9 +546,10 @@ class DiaryLearning:
                 return False
             raise
         history = self.bot.sheets.read("'События'!A2:O")
-        confirmed = [row for row in current_events(history) if value_at(row, 11) == revised[11]]
-        expected_flags = f"|{revised[11]}|" if message_time else ""
-        if (row_fingerprints(confirmed) != row_fingerprints([revised]) or
-                value_at(self.revision_time(revised[8]) or [], 1, None) != expected_flags):
+        key, origin = revised[0][11], revised[0][8]
+        confirmed = [row for row in current_events(history) if value_at(row, 11) == key]
+        expected_flags = f"|{key}|" if message_time else ""
+        if (row_fingerprints(confirmed) != row_fingerprints(revised) or
+                value_at(self.revision_time(origin) or [], 1, None) != expected_flags):
             raise ProviderError("Дневник", "feedback correction unconfirmed")
         return True
