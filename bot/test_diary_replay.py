@@ -262,6 +262,28 @@ class DiaryReplayTest(unittest.TestCase):
         self.assertEqual(self.telegram.message.call_args.args[1].count(" · Оплата · "), 1)
         self.assertEqual(self.telegram.message.call_args.args[1].count("1 мин по схеме учёта"), 2)
 
+    def test_explicit_single_receipt_keeps_supplied_fields_without_replanning(self):
+        self.critic.plan.return_value["reply"] = "Записала покупку. Одна бутылка сока, 48,70 ₽, оплата картой."
+        self.submit("/replay 2026-10-13 06:47 Купила одну бутылку «Сок» в «Лавка». "
+                    "По кассовому чеку от 12.10.2026 в 9:15 итого 48,70 ₽, оплата картой.")
+        self.model.plan.assert_not_called()
+        self.critic.plan.assert_called_once()
+        purchase, payment = self.critic.plan.call_args.args[1]["planned_rows"]
+        self.assertEqual((purchase["unit"], purchase["quantity"], purchase["resource"], purchase["party"]),
+                         ("бутылка", 1, "Сок", "Лавка"))
+        self.assertEqual((payment["quantity"], payment["unit"], payment["account"]), (-48.70, "RUB", ""))
+        self.assertEqual((payment["date"], payment["time"], payment["time_defaulted"]),
+                         ("12.10.2026", "09:15:00", False))
+        self.assertEqual(payment["duration_minutes"], "")
+        self.assertIn("оплата картой", purchase["summary"])
+        self.assertIn("Предложенные строки", self.telegram.message.call_args.args[1])
+
+    def test_receipt_with_another_reported_action_keeps_the_general_planner(self):
+        self.submit("/replay 2026-10-13 06:47 Купила одну бутылку «Сок» в «Лавка». "
+                    "По чеку от 12.10.2026 в 9:15 итог 48,70 ₽, оплата картой. Сделала 13 отжиманий.")
+        self.model.plan.assert_called_once()
+        self.assertIn("13 отжиманий", self.model.plan.call_args.args[1]["text"])
+
     def test_model_and_preparation_failures_have_distinct_stages(self):
         self.model.plan.side_effect = ProviderError("OpenAI", "invalid response")
         with self.assertLogs("root", level="WARNING"):
