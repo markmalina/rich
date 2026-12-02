@@ -191,6 +191,14 @@ def single_rub_receipt_total(text):
     return None
 
 
+def technical_purchase_events(origin, events):
+    return {
+        f"{origin}-e{index}"
+        for index, event in enumerate(events, 1)
+        if event["kind"] == "purchase" and met_number(event["duration"]) is None
+    }
+
+
 def duplicate_receipt_payments(events, text):
     """Identify a second representation of the one explicitly reported receipt."""
     total = single_rub_receipt_total(text)
