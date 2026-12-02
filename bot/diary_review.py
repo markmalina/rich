@@ -11,6 +11,9 @@ from .ledger import strict_object, value_at
 from .providers import ProviderError
 
 
+DIARY_REVIEW_ATTEMPTS = 3
+
+
 PUBLIC_REVIEW_ISSUES = {
     "quantity": "Перепроверю число и единицу измерения по твоему сообщению.",
     "time": "Перепроверю дату и время события.",

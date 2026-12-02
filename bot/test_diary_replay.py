@@ -4,7 +4,7 @@
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from .diary_review import DiaryAudits, DiaryReviewer
 from .main import Bot
@@ -89,19 +89,70 @@ class DiaryReplayTest(unittest.TestCase):
         self.assertIn("Предложенные строки\n", result)
         self.assertIn("Отжимание", result.split("Предложенные строки", 1)[1])
 
-    def test_rejected_plan_gets_no_retry_and_no_approved_result(self):
+    def test_rejected_plan_has_bounded_review_and_labels_unapproved_rows(self):
         self.critic.plan.return_value = {"verdict": "revise", "feedback": "Внутренняя диагностическая подсказка.",
                                         "issue": "quantity", "reply": ""}
         self.submit("/replay 2026-10-13 06:47 " + self.source)
-        self.model.plan.assert_called_once()
-        self.critic.plan.assert_called_once()
+        self.assertEqual(self.model.plan.call_count, 3)
+        self.assertEqual(self.critic.plan.call_count, 3)
+        for call in self.model.plan.call_args_list[1:]:
+            self.assertEqual(call.args[1]["review_feedback"], "Внутренняя диагностическая подсказка.")
         self.telegram.message.assert_called_once()
         text = self.telegram.message.call_args.args[1]
         self.assertIn("учеб", text.lower())
-        self.assertNotIn("отжиман", text.lower())
+        self.assertIn("Отклонённый черновик строк", text)
+        self.assertIn("Отжимание", text)
         self.assertIn("число и единицу", text)
         self.assertNotIn("диагностическая", text)
         self.assertNotIn("Проект ответа", text)
+
+    def test_revision_corrects_a_self_correction_in_one_replay(self):
+        discarded = event("activity", action="Отжимание", quantity=30)
+        corrected = event("activity", action="Отжимание", quantity=12)
+        self.model.plan.side_effect = [plan("record", events=[discarded]),
+                                       plan("record", events=[corrected])]
+        self.critic.plan.side_effect = [
+            {"verdict": "revise", "feedback": "Подтверждены только 12 повторений.", "issue": "quantity", "reply": ""},
+            {"verdict": "accept", "feedback": "", "reply": "Запишу 12 отжиманий."},
+        ]
+        self.submit("/replay 2026-10-13 06:47 Сделал 30 отжиманий, нет, двенадцать.")
+        self.assertEqual(self.model.plan.call_count, 2)
+        self.assertEqual(self.critic.plan.call_count, 2)
+        self.assertEqual(self.critic.plan.call_args.args[1]["planned_rows"][0]["quantity"], 12)
+        self.telegram.message.assert_called_once()
+        answer = self.telegram.message.call_args.args[1]
+        self.assertIn("12 повт.", answer)
+        self.assertNotIn("30", answer)
+
+    def test_purchase_rows_and_safe_diagnostics_for_review_error(self):
+        purchase = event("purchase", summary="Купила одну бутылку воды", resource="Вода",
+                         quantity=1, unit="шт.", amount=63.70, currency="RUB")
+        self.model.plan.return_value = plan("record", events=[purchase])
+        self.critic.plan.side_effect = ProviderError("OpenAI", "private upstream detail")
+        with self.assertLogs("root", level="WARNING") as logs:
+            self.submit("/replay 2026-10-13 06:47 Купила бутылку воды за 63,70 ₽.")
+        rows = self.critic.plan.call_args.args[1]["planned_rows"]
+        self.assertEqual([(row["action"], row["quantity"]) for row in rows],
+                         [("Приобретение", 1), ("Оплата", -63.70)])
+        self.telegram.message.assert_called_once()
+        self.assertIn("Этап: независимая сверка черновика.", self.telegram.message.call_args.args[1])
+        self.assertIn("stage=review reason=provider_error", "\n".join(logs.output))
+        self.assertNotIn("private upstream detail", "\n".join(logs.output))
+        self.assertNotIn("private upstream detail", self.telegram.message.call_args.args[1])
+
+    def test_model_and_preparation_failures_have_distinct_stages(self):
+        self.model.plan.side_effect = ProviderError("OpenAI", "invalid response")
+        with self.assertLogs("root", level="WARNING"):
+            self.submit("/replay 2026-10-13 06:47 " + self.source, number=42)
+        self.assertIn("Этап: разбор исходного сообщения.", self.telegram.message.call_args.args[1])
+        self.critic.plan.assert_not_called()
+        self.model.plan.side_effect = None
+        with patch.object(self.bot, "prepare_plan", side_effect=ValueError("private source")):
+            with self.assertLogs("root", level="WARNING"):
+                self.submit("/replay 2026-10-13 06:47 " + self.source, number=43)
+        self.assertIn("Этап: подготовка строк.", self.telegram.message.call_args.args[1])
+        self.assertNotIn("private source", self.telegram.message.call_args.args[1])
+        self.critic.plan.assert_not_called()
 
     def test_ignore_shows_reviewer_approved_reply_and_classification(self):
         self.model.plan.return_value = plan("ignore", message="Исходный черновик планировщика.")
