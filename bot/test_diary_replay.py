@@ -83,6 +83,7 @@ class DiaryReplayTest(unittest.TestCase):
         self.assertEqual((row["quantity"], row["unit"]), (13, "повт."))
         self.assertEqual((row["date"], row["time"]), ("13.10.2026", "06:47:00"))
         self.assertTrue(row["time_defaulted"])
+        self.assertIn("source_excerpt", self.critic.plan.call_args.args[2]["properties"])
         self.telegram.message.assert_called_once()
         chat, result = self.telegram.message.call_args.args[:2]
         self.assertEqual(chat, 7)
@@ -130,6 +131,21 @@ class DiaryReplayTest(unittest.TestCase):
         answer = self.telegram.message.call_args.args[1]
         self.assertIn("12 повт.", answer)
         self.assertNotIn("30", answer)
+
+    def test_revision_displays_only_an_excerpt_present_in_the_original(self):
+        response = {"verdict": "revise", "feedback": "Подробности проверки остаются внутренними.",
+                    "issue": "missing_fact", "reply": "", "revised_field": "quantity",
+                    "source_excerpt": "13 отжиманий"}
+        self.critic.plan.return_value = response
+        self.submit("/replay 2026-10-13 06:47 " + self.source)
+        first = self.telegram.message.call_args.args[1]
+        self.assertIn("Поле «количество». Фрагмент исходника «13 отжиманий».", first)
+        self.assertNotIn(response["feedback"], first)
+        response["source_excerpt"] = "Текст вне сообщения."
+        self.submit("/replay 2026-10-13 06:47 " + self.source, number=42)
+        second = self.telegram.message.call_args.args[1]
+        self.assertIn("Поле «количество».", second)
+        self.assertNotIn(response["source_excerpt"], second)
 
     def test_purchase_rows_and_safe_diagnostics_for_review_error(self):
         purchase = event("purchase", summary="Купила одну бутылку воды", resource="Вода",
