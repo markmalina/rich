@@ -75,6 +75,7 @@ class DiaryReplayTest(unittest.TestCase):
         self.assertEqual(request["received_at_msk"], request["sent_at_msk"])
         self.assertIsNone(request.get("previous_question"))
         self.assertTrue(any(action[0] == "Отжимание" for action in request["actions"]))
+        self.assertIn("time_source", self.model.plan.call_args.args[2]["properties"]["events"]["items"]["properties"])
         self.critic.plan.assert_called_once()
         review_instructions = self.critic.plan.call_args.args[0]
         self.assertIn("Моё правило.", review_instructions)
@@ -141,8 +142,9 @@ class DiaryReplayTest(unittest.TestCase):
             ["Подтягивание", "Физические упражнения", "повт.", "", "", "", "Физические упражнения"],
         ]
         self.model.plan.return_value = plan("record", events=[
-            event("activity", action="Приседание", quantity=26),
-            event("activity", action="Подтягивание", quantity=7, summary="Второй подход из 7 подтягиваний"),
+            event("activity", action="Приседание", quantity=26, time="06:47", time_source="06:47"),
+            event("activity", action="Подтягивание", quantity=7, summary="Второй подход из 7 подтягиваний",
+                  time="06:47", time_source=None),
         ])
         self.critic.plan.return_value["reply"] = "Записала 26 приседаний и второй подход из 7 подтягиваний."
         read = self.sheets.read
@@ -155,6 +157,15 @@ class DiaryReplayTest(unittest.TestCase):
                          [("Приседание", 26), ("Подтягивание", 7)])
         self.assertTrue(all(r["time_defaulted"] for r in candidate["planned_rows"]))
         self.assertIn("Второй подход", self.telegram.message.call_args.args[1])
+
+    def test_explicit_clock_in_text_is_kept_distinct_from_replay_timestamp(self):
+        self.model.plan.return_value = plan("record", events=[
+            event("activity", action="Отжимание", quantity=13, time="06:12", time_source="в 6:12"),
+        ])
+        self.submit("/replay 2026-10-13 06:47 Сделал 13 отжиманий в 6:12.")
+        row = self.critic.plan.call_args.args[1]["planned_rows"][0]
+        self.assertEqual(row["time"], "06:12:00")
+        self.assertFalse(row["time_defaulted"])
 
     def test_revision_displays_only_an_excerpt_present_in_the_original(self):
         response = {"verdict": "revise", "feedback": "Подробности проверки остаются внутренними.",
