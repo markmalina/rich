@@ -1072,9 +1072,10 @@ class Bot:
         batch = self.record_batch(update_id, chat, events, origin, received, actions, previous, rules_revision)
         self.stage_batch(batch)
 
-    def record_batch(self, update_id, chat, events, origin, received, actions, previous, rules_revision):
+    def record_batch(self, update_id, chat, events, origin, received, actions, previous, rules_revision, *, source_text=""):
         weights = self.sheets.read("'Действия'!I2")
-        rows, fallback = ledger_rows(events, origin, received, actions, weights[0][0] if weights else None)
+        rows, fallback = ledger_rows(events, origin, received, actions, weights[0][0] if weights else None,
+                                     source_text=source_text)
         if not rows:
             raise Clarification("Уточни, какой факт нужно учесть.")
         return EventWrite(chat, origin, update_id, self.sheets.spreadsheet_id, rows, fallback, previous,
@@ -1227,7 +1228,7 @@ class Bot:
         if mime in IMAGE_TYPES:
             self.progress_stage(update_id, chat, "Читаю правила и справочник Дневника")
         try:
-            revision, instructions = self.diary_instructions()
+            revision, instructions, manifest = self.diary_instructions()
         except ProviderError as error:
             if self.rules is None:
                 raise
@@ -1257,6 +1258,7 @@ class Bot:
         }
         job = {
             "chat": chat, "origin": origin, "input_origin": origin, "rules": instructions, "request": payload,
+            "review_rules": manifest,
             "received": received.isoformat(), "actions": actions, "revision": revision,
             "image": [suffix, mime] if image else None, "correction": False,
         }
@@ -1303,9 +1305,8 @@ class Bot:
             local_rules = read_manifest_range(self.sheets, LOCAL_RULES)
         else:
             revision, instructions, local_rules = self.rules.read(self.sheets)
-        if local_rules:
-            instructions += self.diary_rule_text("Пункты Манифеста владельца", local_rules)
-        return revision, instructions
+        manifest = self.diary_rule_text("Пункты Манифеста владельца", local_rules) if local_rules else ""
+        return revision, instructions + manifest, manifest
 
     @staticmethod
     def diary_rule_text(title, rows):
@@ -1376,7 +1377,8 @@ class Bot:
                                     if receipt_table else "Проверяю черновик")
                 with review_step("receipt_review" if receipt_table else "review"):
                     result, feedback = self.diary_reviewer.review(
-                        payload, plan, decision, batch, result, job["actions"], job["rules"], image=image,
+                        payload, plan, decision, batch, result, job["actions"], job.get("review_rules", job["rules"]),
+                        image=image,
                         receipt_table=receipt_table, on_revision=lambda detail: self.progress_stage(
                             update_id, job["chat"], "Замечание к черновику", detail),
                     )
@@ -1680,7 +1682,7 @@ class Bot:
             match decision:
                 case "record":
                     batch = self.record_batch(update_id, chat, plan["events"], event_source, event_received,
-                                              actions, keep_question, revision)
+                                              actions, keep_question, revision, source_text=context["text"])
                     if self.diary_reviewer:
                         result = plan["message"] or self.diary_confirmation(batch.rows)
                     else:

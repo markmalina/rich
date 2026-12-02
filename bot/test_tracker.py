@@ -98,6 +98,23 @@ class LedgerTest(unittest.TestCase):
         with self.assertRaises(Clarification):
             ledger_rows([event("purchase", currency="RUB")], "tg-7-2", NOW, ACTIONS, None)
 
+    def test_same_size_fee_and_two_distinct_receipts_remain_separate(self):
+        actions = action_catalog(ACTIONS.values())
+        purchase = event("purchase", summary="Купила чай", party="Магазин", amount=81, currency="RUB")
+        fee = event("expense", summary="Комиссия", party="Банк", amount=81, currency="RUB")
+        rows, _ = ledger_rows([purchase, fee], "tg-7-2", NOW, actions, None,
+                              source_text="По чеку итог 81 ₽. Отдельно комиссия столько же.")
+        self.assertEqual([row[3] for row in rows], ["Приобретение", "Оплата", "Расход"])
+        second = {**purchase, "summary": "Купила кофе", "time": "10:00"}
+        rows, _ = ledger_rows([purchase, second], "tg-7-2", NOW, actions, None,
+                              source_text="По чеку за чай итог 81 ₽, по другому чеку за кофе итог 81 ₽.")
+        self.assertEqual([row[3] for row in rows], ["Приобретение", "Оплата", "Приобретение", "Оплата"])
+
+    def test_negative_purchase_quantity_cannot_create_rows(self):
+        purchase = event("purchase", summary="Покупка", amount=81, currency="RUB", quantity=-1)
+        with self.assertRaisesRegex(Clarification, "количество"):
+            ledger_rows([purchase], "tg-7-2", NOW, ACTIONS, None)
+
     def test_food_mass_stays_in_quantity_and_counts_as_one_meal(self):
         rows, _ = ledger_rows([
             event("fact", action="Завтрак", quantity=50, unit="г", resource="Каша", body_weight_kg=50),

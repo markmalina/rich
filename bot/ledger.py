@@ -31,6 +31,13 @@ PAYMENT_ACTION = "Оплата"
 FINANCIAL_LABELS = {"Финансы", PURCHASE_ACTION, PAYMENT_ACTION, *FINANCE_ACTIONS.values()}
 OUTGOING_ACTIONS = {PAYMENT_ACTION, FINANCE_ACTIONS["expense"]}
 MONEY_ACTIONS = {PAYMENT_ACTION, *FINANCE_ACTIONS.values()}
+RECEIPT_WORD = re.compile(r"\bчек(?:у|е|а|ом)?\b", re.IGNORECASE)
+RECEIPT_TOTAL_RUB = re.compile(
+    r"\b(?:итог(?:о)?|к оплате)\s*[:=—-]?\s*(\d{1,12}(?:[.,]\d{1,2})?)\s*(?:₽|руб\b|RUB\b)",
+    re.IGNORECASE,
+)
+AMOUNT_RUB = re.compile(r"(?<![\d.,])(\d{1,12}(?:[.,]\d{1,2})?)\s*(?:₽|руб\b|RUB\b)", re.IGNORECASE)
+PAYMENT_DESCRIPTION = re.compile(r"^оплат[аиу]\s+(?:покупк[аиу]|чек[ау])\b", re.IGNORECASE)
 EVENT_FIELDS = {
     "date": "string", "time": "string", "action": "string", "summary": "string",
     "quantity": "number", "unit": "string", "duration": "number", "resource": "string",
@@ -174,11 +181,46 @@ def met_number(value):
     return result if math.isfinite(result) and result > 0 else None
 
 
-def ledger_rows(events, origin, received, actions, default_weight):
+def duplicate_receipt_payments(events, text):
+    """Identify a second representation of the one explicitly reported receipt."""
+    totals = RECEIPT_TOTAL_RUB.findall(text)
+    if len(totals) != 1 or len(RECEIPT_WORD.findall(text)) != 1:
+        return set()
+    total = Decimal(totals[0].replace(",", "."))
+    if sum(Decimal(value.replace(",", ".")) == total for value in AMOUNT_RUB.findall(text)) != 1:
+        return set()
+
+    matching = [
+        (index, event) for index, event in enumerate(events, 1)
+        if event["kind"] in {"purchase", "expense"} and event["currency"] == "RUB"
+        and type(event["amount"]) in (int, float) and Decimal(str(event["amount"])) == total
+    ]
+    purchases = [
+        event for _, event in matching if event["kind"] == "purchase"
+        and not PAYMENT_DESCRIPTION.match((event["summary"] or "").strip())
+        and (event["quantity"] is None or event["quantity"] > 0)
+    ]
+    if len(purchases) != 1:
+        return set()
+    purchase = purchases[0]
+    return {
+        index for index, event in matching
+        if PAYMENT_DESCRIPTION.match((event["summary"] or "").strip())
+        and all(not (purchase[field] and event[field])
+                or purchase[field].strip().casefold() == event[field].strip().casefold()
+                for field in ("party", "date", "time"))
+        and not event["gratitude"]
+    }
+
+
+def ledger_rows(events, origin, received, actions, default_weight, *, source_text=""):
     if not events or len(events) > 20:
         raise Clarification("Перечисли до 20 событий в одном сообщении.")
+    duplicate_payments = duplicate_receipt_payments(events, source_text) if len(events) > 1 and source_text else set()
     result, by_message_time = [], []
     for index, event in enumerate(events, start=1):
+        if index in duplicate_payments:
+            continue
         event_id = f"{origin}-e{index}"
         day, clock, used_receipt_time = event_clock(event, received)
         if used_receipt_time:
@@ -208,6 +250,8 @@ def ledger_rows(events, origin, received, actions, default_weight):
             if len(currency) != 3 or not currency.isascii() or not currency.isalpha() or currency != currency.upper():
                 raise Clarification("В какой валюте была сумма?")
             if kind == "purchase":
+                if event["quantity"] is not None and event["quantity"] < 0:
+                    raise Clarification("Какое количество было куплено?")
                 resource = event["resource"] or "Покупка"
                 total = format(Decimal(str(amount)), "f")
                 purchase_label = f"{summary} · итог {total} {currency}"

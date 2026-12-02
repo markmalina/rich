@@ -76,6 +76,9 @@ class DiaryReplayTest(unittest.TestCase):
         self.assertIsNone(request.get("previous_question"))
         self.assertTrue(any(action[0] == "Отжимание" for action in request["actions"]))
         self.critic.plan.assert_called_once()
+        review_instructions = self.critic.plan.call_args.args[0]
+        self.assertIn("Моё правило.", review_instructions)
+        self.assertNotIn("Действующее правило Rich.", review_instructions)
         candidate = self.critic.plan.call_args.args[1]
         self.assertEqual(candidate["text"], self.source)
         self.assertIs(candidate["replay"], True)
@@ -132,6 +135,27 @@ class DiaryReplayTest(unittest.TestCase):
         self.assertIn("12 повт.", answer)
         self.assertNotIn("30", answer)
 
+    def test_self_correction_sends_each_new_exercise_to_the_independent_check(self):
+        actions = [
+            ["Приседание", "Физические упражнения", "повт.", "", "", "", "Физические упражнения"],
+            ["Подтягивание", "Физические упражнения", "повт.", "", "", "", "Физические упражнения"],
+        ]
+        self.model.plan.return_value = plan("record", events=[
+            event("activity", action="Приседание", quantity=26),
+            event("activity", action="Подтягивание", quantity=7, summary="Второй подход из 7 подтягиваний"),
+        ])
+        self.critic.plan.return_value["reply"] = "Записала 26 приседаний и второй подход из 7 подтягиваний."
+        read = self.sheets.read
+        with patch.object(self.sheets, "read", side_effect=lambda area:
+                          actions if area == "'Действия'!A2:G" else read(area)):
+            self.submit("/replay 2026-10-13 06:47 Пятнадцать выпадов… нет, выпады уже называла. "
+                        "Сделала 26 приседаний и второй подход из 7 подтягиваний.")
+        candidate = self.critic.plan.call_args.args[1]
+        self.assertEqual([(r["action"], r["quantity"]) for r in candidate["planned_rows"]],
+                         [("Приседание", 26), ("Подтягивание", 7)])
+        self.assertTrue(all(r["time_defaulted"] for r in candidate["planned_rows"]))
+        self.assertIn("Второй подход", self.telegram.message.call_args.args[1])
+
     def test_revision_displays_only_an_excerpt_present_in_the_original(self):
         response = {"verdict": "revise", "feedback": "Подробности проверки остаются внутренними.",
                     "issue": "missing_fact", "reply": "", "revised_field": "quantity",
@@ -172,6 +196,18 @@ class DiaryReplayTest(unittest.TestCase):
         self.assertEqual(len(lines), 4)
         self.assertTrue(all(line.endswith("1 мин по схеме учёта") for line in lines[:2]))
         self.assertTrue(all(line.endswith("1.0 мин") for line in lines[2:]))
+
+    def test_one_text_receipt_drops_duplicate_debit_before_independent_review(self):
+        purchase = event("purchase", summary="Купила сок", resource="Сок", party="Магазин",
+                         amount=49.20, currency="RUB", quantity=1, unit="бутылка")
+        repeated_payment = {**purchase, "summary": "Оплата покупки сока", "quantity": -1}
+        expense = event("expense", summary="Оплата чека", party="Магазин", amount=49.20, currency="RUB")
+        self.model.plan.return_value = plan("record", events=[purchase, repeated_payment, expense])
+        self.critic.plan.return_value["reply"] = "Записала бутылку сока и оплату 49,20 ₽."
+        self.submit("/replay 2026-10-13 06:47 Купила бутылку сока. По кассовому чеку от 13.10 итог 49,20 ₽.")
+        rows = self.critic.plan.call_args.args[1]["planned_rows"]
+        self.assertEqual([(r["action"], r["quantity"]) for r in rows], [("Приобретение", 1), ("Оплата", -49.20)])
+        self.assertEqual(self.telegram.message.call_args.args[1].count(" · Оплата · "), 1)
 
     def test_model_and_preparation_failures_have_distinct_stages(self):
         self.model.plan.side_effect = ProviderError("OpenAI", "invalid response")
