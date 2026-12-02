@@ -29,7 +29,7 @@ from .inbox_write import InboxPending, InboxWrites
 from .live_progress import LiveProgress, PAUSE_REASONS
 from .ledger import (
     Clarification, INBOX_HEADERS, MONEY_ACTIONS, MOSCOW, PLAN_SCHEMA, TELEGRAM_EVENT, action_catalog,
-    ledger_rows, revised_quantity, sheets_timestamp, summarize_query, value_at,
+    ledger_rows, packaged_food_plan, revised_quantity, sheets_timestamp, summarize_query, value_at,
 )
 from .manual import HELP as MANUAL_HELP, RECORD_COMMAND, parse_manual
 from .onboarding import FILE_ID, OAUTH_KEYS, PilotProvisioner, oauth_session, runtime_registry_id, verified_google_accounts
@@ -1378,7 +1378,8 @@ class Bot:
         previous = payload.get("previous_question")
         received = dt.datetime.fromisoformat(job["received"])
         sent = dt.datetime.fromisoformat(payload["sent_at_msk"])
-        attempts = DIARY_REVIEW_ATTEMPTS if self.diary_reviewer else 1
+        packaged = None if image else packaged_food_plan(payload["transcript"] or payload["text"], job["actions"])
+        attempts = DIARY_REVIEW_ATTEMPTS if self.diary_reviewer and packaged is None else 1
         schema = RECEIPT_PLAN_SCHEMA if image and self.diary_reviewer else PLAN_SCHEMA
         for attempt in range(attempts):
             if (attempt or feedback) and self.allow_model():
@@ -1387,8 +1388,8 @@ class Bot:
                 self.progress_stage(update_id, job["chat"], "Повторно разбираю изображение" if feedback
                                     else "Распознаю изображение")
             with review_step("ocr" if image else "plan"):
-                plan = self.model.plan(job["rules"], {**payload, "review_feedback": feedback} if feedback else payload,
-                                       schema, image)
+                plan = packaged or self.model.plan(
+                    job["rules"], {**payload, "review_feedback": feedback} if feedback else payload, schema, image)
             continues = bool(previous and plan.get("continues"))
             continues_query = continues and previous.get("kind") == "diary_query"
             if ((plan["decision"] == "query" or continues_query) and (self.question_reviewer or self.diary_reviewer)

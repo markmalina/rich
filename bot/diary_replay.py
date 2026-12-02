@@ -10,7 +10,7 @@ import logging
 import re
 
 from .diary_review import DIARY_REVIEW_ATTEMPTS
-from .ledger import (EVENT_FIELDS, MOSCOW, PAYMENT_ACTION, PLAN_SCHEMA, PURCHASE_ACTION, action_catalog,
+from .ledger import (EVENT_FIELDS, MOSCOW, PAYMENT_ACTION, PLAN_SCHEMA, PURCHASE_ACTION, action_catalog, packaged_food_plan,
                      single_rub_receipt_total, strict_object,
                      technical_purchase_events)
 from .providers import ProviderError, RecipientUnavailable, TelegramAccessRevoked, TelegramFloodWait, TelegramPollConflict
@@ -297,12 +297,14 @@ def preview(bot, message, update_id):
     revision_context = {}
     plain_receipt_total = single_rub_receipt_total(text) if not image else None
     explicit_receipt = explicit_text_receipt_plan(text, plain_receipt_total) if plain_receipt_total is not None else None
+    packaged = None if image else packaged_food_plan(text, actions)
+    explicit = explicit_receipt or packaged
     needs_time_evidence = not image and plain_receipt_total is None
     schema = RECEIPT_PLAN_SCHEMA if image else TEXT_REPLAY_SCHEMA if needs_time_evidence else PLAN_SCHEMA
-    attempts = 1 if explicit_receipt else DIARY_REVIEW_ATTEMPTS
+    attempts = 1 if explicit else DIARY_REVIEW_ATTEMPTS
     for attempt in range(1, attempts + 1):
-        if explicit_receipt:
-            plan = explicit_receipt
+        if explicit:
+            plan = explicit
         else:
             if bot.allow_model():
                 return "Этап: разбор исходного сообщения. Планировщик сейчас недоступен."
@@ -330,7 +332,7 @@ def preview(bot, message, update_id):
                 update_id, bot.owner, plan, "replay", stamp, stamp, text, plan.get("extracted") or "",
                 actions, None, revision)
             table = table_for_receipt(plan, decision, batch) if image else None
-            if batch and not image:
+            if batch and not image and packaged is None:
                 draft = replay_confirmation(batch.rows)
         if bot.allow_model():
             return "Этап: независимая сверка черновика. Проверяющая модель сейчас недоступна."

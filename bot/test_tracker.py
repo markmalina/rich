@@ -12,7 +12,10 @@ from unittest.mock import Mock, patch
 
 from .event_write import EventWrite
 from .group_reports import build_report
-from .ledger import EVENT_FIELDS, INBOX_HEADERS, MOSCOW, QUERY_FIELDS, Clarification, action_catalog, ledger_rows, summarize_query
+from .ledger import (
+    EVENT_FIELDS, INBOX_HEADERS, MOSCOW, QUERY_FIELDS, Clarification, action_catalog, ledger_rows,
+    packaged_food_plan, summarize_query,
+)
 from . import main as worker
 from .main import EVENT_UNCONFIRMED, Bot, attachment
 from .providers import ProviderError, RecipientUnavailable, Telegram, TelegramAccessRevoked
@@ -113,6 +116,17 @@ class LedgerTest(unittest.TestCase):
         self.assertEqual(known[4:6], [20, "г"])
         with self.assertRaises(Clarification):
             ledger_rows([{**acquire, "amount": 300}], source, NOW, ACTIONS, None)
+
+    def test_packaged_purchase_keeps_unmatched_sentences_for_the_general_planner(self):
+        actions = {**ACTIONS, "Приём еды": ["Приём еды", "Приём пищи"]}
+        for text in (
+            "Купила орехи за 900 ₽, 300 г, съела, остался пакет 225 г с упаковкой.",
+            "Куплю 300 г орехов, съела, остался пакет 225 г с упаковкой.",
+            "Купила 300 г орехов, съела, остался пакет 225 г с упаковкой. Сварила рис.",
+            "Купила 300 г орехов, съела, остался пакет 225 г.",
+        ):
+            with self.subTest(text=text):
+                self.assertIsNone(packaged_food_plan(text, actions))
 
     def test_same_size_fee_and_two_distinct_receipts_remain_separate(self):
         actions = action_catalog(ACTIONS.values())

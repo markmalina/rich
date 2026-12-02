@@ -253,6 +253,24 @@ class DiaryReplayTest(unittest.TestCase):
                          [("Приобретение", 300, "г"), ("Завтрак", None, "")])
         self.assertIn("масса пустого пакета неизвестна", self.telegram.message.call_args.args[1])
 
+    def test_explicit_packaged_purchase_uses_independent_review_without_a_guessed_duration(self):
+        read = self.sheets.read
+
+        def with_meal_action(area):
+            rows = read(area)
+            if area == "'Действия'!A2:G":
+                return rows + [["Приём еды", "Приём пищи", "приём"]]
+            return rows
+
+        with patch.object(self.sheets, "read", side_effect=with_meal_action):
+            self.submit("/replay 2026-10-13 06:47 Купила орехи, 300 граммов, съела часть, осталась пачка 225 г вместе с упаковкой.")
+        self.model.plan.assert_not_called()
+        self.critic.plan.assert_called_once()
+        rows = self.critic.plan.call_args.args[1]["planned_rows"]
+        self.assertEqual([(row["action"], row["quantity"], row["unit"], row["duration_minutes"]) for row in rows],
+                         [("Приобретение", 300, "г", ""), ("Приём еды", None, "", "")])
+        self.assertIn("Сколько весит пустая упаковка?", self.telegram.message.call_args.args[1])
+
     def test_purchase_preview_distinguishes_technical_and_reported_minutes(self):
         purchase = event("purchase", summary="Купила воду", resource="Вода", amount=37, currency="RUB")
         self.model.plan.return_value = plan("record", events=[purchase, {**purchase, "duration": 1}])
