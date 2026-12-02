@@ -5,6 +5,7 @@
 
 from contextlib import contextmanager
 import datetime as dt
+from decimal import Decimal
 import logging
 import re
 
@@ -32,6 +33,24 @@ RETRACTION = re.compile(r"(?:ой[,\s]+)?(?:[а-яё]+,\s*)?нет[.!]?", re.IGN
 RECALL = re.compile(r"\bэто\s+(?:я\s+)?уже\s+(?:говорил[аи]?|записал[аи]?|записано)\b", re.IGNORECASE)
 WORKOUT_COUNT = re.compile(r"(?<![\d.,])(\d{1,5})\s+([а-яё]+)", re.IGNORECASE)
 DURATION_WORD = re.compile(r"\b(?:мин(?:ут[а-яё]*)?|сек(?:унд[а-яё]*)?|час(?:а|ов)?)\b", re.IGNORECASE)
+NUMERIC_CLOCK = re.compile(r"(?<![\d:])([01]?\d|2[0-3]):([0-5]\d)(?::([0-5]\d))?(?![\d:])")
+WORD_CLOCK = re.compile(
+    r"\b(?:полдень|полночь|пол[а-яё]+ого|(?:в|к|около)\s+(?:\d{1,2}|[а-яё]+)\s+"
+    r"(?:час(?:а|ов)?|утра|дня|вечера|ночи))\b", re.IGNORECASE,
+)
+REPETITION_PERIOD = re.compile(r"\b(раз|подход)\s+за\s+(день|тренировку)\b", re.IGNORECASE)
+PERIOD_SOURCE = {
+    "день": re.compile(r"\b(?:сегодня|за\s+(?:день|сутки)|с\s+(?:утра|начала\s+дня))\b", re.IGNORECASE),
+    "тренировку": re.compile(r"\b(?:за|на|во\s+время)\s+(?:этой\s+)?тренировк[еуи]\b", re.IGNORECASE),
+}
+CONTAINER_UNITS = {
+    "бутылку": "бутылка", "банку": "банка", "упаковку": "упаковка", "пачку": "пачка",
+    "коробку": "коробка", "пакет": "пакет",
+}
+SINGLE_ITEM_PURCHASE = re.compile(
+    rf"^(?:я\s+)?купил[аи]?\s+(?:одну|один|1)\s+({'|'.join(CONTAINER_UNITS)})\s+([^.!?;,\n]+)",
+    re.IGNORECASE,
+)
 
 
 STAGE_LABELS = {
@@ -115,8 +134,44 @@ def verify_text_time(plan, text):
     """Keep clock time only when the planner can point to it in the historical text."""
     for event in plan["events"]:
         evidence = (event.pop("time_source", None) or "").strip()
-        if event["time"] and (not evidence or evidence not in text):
+        if not event["time"]:
+            continue
+        try:
+            clock = dt.time.fromisoformat(event["time"])
+        except ValueError:
             event["time"] = None
+            continue
+        numeric = NUMERIC_CLOCK.findall(evidence)
+        if numeric:
+            supported = any(clock == dt.time(int(hour), int(minute), int(second or 0))
+                            for hour, minute, second in numeric)
+        else:
+            supported = WORD_CLOCK.search(evidence) is not None
+        if not supported or evidence not in text:
+            event["time"] = None
+
+
+def preserve_stated_exercise_period(plan, text):
+    for event in plan["events"]:
+        if event["kind"] == "activity" and event["summary"]:
+            event["summary"] = REPETITION_PERIOD.sub(
+                lambda match: match[0] if PERIOD_SOURCE[match[2].casefold()].search(text) else match[1],
+                event["summary"],
+            )
+
+
+def preserve_stated_purchase_unit(plan, text, total):
+    match = SINGLE_ITEM_PURCHASE.match(text.lstrip())
+    if not match or re.search(r"\b(?:и|плюс)\b", match[2], re.IGNORECASE):
+        return
+    candidates = [
+        event for event in plan["events"]
+        if event["kind"] == "purchase" and event["currency"] == "RUB"
+        and event["amount"] is not None and Decimal(str(event["amount"])) == total
+        and event["quantity"] in (None, 1)
+    ]
+    if len(candidates) == 1 and candidates[0]["unit"] in (None, "", "покупка", "шт."):
+        candidates[0].update(quantity=1, unit=CONTAINER_UNITS[match[1].casefold()])
 
 
 def remove_retracted_exercises(plan, text):
@@ -206,6 +261,9 @@ def preview(bot, message, update_id):
                 verify_text_time(plan, text)
             if not image:
                 remove_retracted_exercises(plan, text)
+                preserve_stated_exercise_period(plan, text)
+            if plain_receipt_total is not None:
+                preserve_stated_purchase_unit(plan, text, plain_receipt_total)
             if plain_receipt_total is not None and not DURATION_WORD.search(text):
                 for event in plan["events"]:
                     if event["kind"] == "purchase" and event["duration"] == 1:

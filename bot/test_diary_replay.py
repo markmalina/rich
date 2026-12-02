@@ -151,8 +151,8 @@ class DiaryReplayTest(unittest.TestCase):
             event("activity", action="Отжимание", quantity=42),
             event("activity", action="Отжимание", quantity=23),
             event("activity", action="Приседание", quantity=26, time="06:47", time_source="06:47"),
-            event("activity", action="Подтягивание", quantity=7, summary="Второй подход из 7 подтягиваний",
-                  time="06:47", time_source=None),
+            event("activity", action="Подтягивание", quantity=7, summary="Второй подход за день из 7 подтягиваний",
+                  time="06:47", time_source="второй подход из 7 подтягиваний"),
         ])
         self.critic.plan.return_value["reply"] = "Записала 26 приседаний и второй подход из 7 подтягиваний."
         read = self.sheets.read
@@ -164,6 +164,7 @@ class DiaryReplayTest(unittest.TestCase):
         self.assertEqual([(r["action"], r["quantity"]) for r in candidate["planned_rows"]],
                          [("Приседание", 26), ("Подтягивание", 7)])
         self.assertTrue(all(r["time_defaulted"] for r in candidate["planned_rows"]))
+        self.assertEqual(candidate["planned_rows"][1]["summary"], "Второй подход из 7 подтягиваний")
         self.assertIn("Второй подход", self.telegram.message.call_args.args[1])
 
     def test_self_correction_preserves_a_separate_set_confirmed_later_in_the_text(self):
@@ -188,12 +189,21 @@ class DiaryReplayTest(unittest.TestCase):
 
     def test_explicit_clock_in_text_is_kept_distinct_from_replay_timestamp(self):
         self.model.plan.return_value = plan("record", events=[
-            event("activity", action="Отжимание", quantity=13, time="06:12", time_source="в 6:12"),
+            event("activity", action="Отжимание", quantity=13, time="06:12", time_source="в 6:12",
+                  summary="13 отжиманий, второй подход за день"),
         ])
-        self.submit("/replay 2026-10-13 06:47 Сделал 13 отжиманий в 6:12.")
+        self.submit("/replay 2026-10-13 06:47 Сделал 13 отжиманий в 6:12, это второй подход за день.")
         row = self.critic.plan.call_args.args[1]["planned_rows"][0]
         self.assertEqual(row["time"], "06:12:00")
         self.assertFalse(row["time_defaulted"])
+        self.assertIn("за день", row["summary"])
+        self.model.plan.return_value["events"] = [
+            event("activity", action="Отжимание", quantity=13, time="06:47", time_source="в 6:12"),
+        ]
+        self.submit("/replay 2026-10-13 06:47 Сделал 13 отжиманий в 6:12.", number=42)
+        row = self.critic.plan.call_args.args[1]["planned_rows"][0]
+        self.assertIsNone(row["time"])
+        self.assertTrue(row["time_defaulted"])
 
     def test_revision_displays_only_an_excerpt_present_in_the_original(self):
         response = {"verdict": "revise", "feedback": "Подробности проверки остаются внутренними.",
@@ -238,14 +248,15 @@ class DiaryReplayTest(unittest.TestCase):
 
     def test_one_text_receipt_drops_duplicate_debit_before_independent_review(self):
         purchase = event("purchase", summary="Купила сок", resource="Сок", party="Магазин",
-                         amount=49.20, currency="RUB", quantity=1, unit="бутылка", duration=1)
+                         amount=49.20, currency="RUB", quantity=1, unit="покупка", duration=1)
         repeated_payment = {**purchase, "summary": "Оплата покупки сока", "quantity": -1}
         expense = event("expense", summary="Оплата чека", party="Магазин", amount=49.20, currency="RUB")
         self.model.plan.return_value = plan("record", events=[purchase, repeated_payment, expense])
         self.critic.plan.return_value["reply"] = "Записала бутылку сока и оплату 49,20 ₽."
-        self.submit("/replay 2026-10-13 06:47 Купила бутылку сока. По кассовому чеку от 13.10 итог 49,20 ₽.")
+        self.submit("/replay 2026-10-13 06:47 Купила одну бутылку сока. По кассовому чеку от 13.10 итог 49,20 ₽.")
         rows = self.critic.plan.call_args.args[1]["planned_rows"]
         self.assertEqual([(r["action"], r["quantity"]) for r in rows], [("Приобретение", 1), ("Оплата", -49.20)])
+        self.assertEqual(rows[0]["unit"], "бутылка")
         self.assertEqual([r["duration_minutes"] for r in rows], ["", ""])
         self.assertNotIn("time_source", self.model.plan.call_args.args[2]["properties"]["events"]["items"]["properties"])
         self.assertEqual(self.telegram.message.call_args.args[1].count(" · Оплата · "), 1)
