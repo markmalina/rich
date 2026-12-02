@@ -9,7 +9,8 @@ import logging
 import re
 
 from .diary_review import DIARY_REVIEW_ATTEMPTS
-from .ledger import MOSCOW, PLAN_SCHEMA, action_catalog, met_number, single_rub_receipt_total, strict_object
+from .ledger import (MOSCOW, PLAN_SCHEMA, action_catalog, single_rub_receipt_total, strict_object,
+                     technical_purchase_events)
 from .providers import ProviderError, RecipientUnavailable, TelegramAccessRevoked, TelegramFloodWait, TelegramPollConflict
 from .receipt_table import RECEIPT_PLAN_SCHEMA, plain_receipt, table_for_receipt
 
@@ -30,6 +31,7 @@ TEXT_REPLAY_SCHEMA = strict_object({
 RETRACTION = re.compile(r"(?:ой[,\s]+)?(?:[а-яё]+,\s*)?нет[.!]?", re.IGNORECASE)
 RECALL = re.compile(r"\bэто\s+(?:я\s+)?уже\s+(?:говорил[аи]?|записал[аи]?|записано)\b", re.IGNORECASE)
 WORKOUT_COUNT = re.compile(r"(?<![\d.,])(\d{1,5})\s+([а-яё]+)", re.IGNORECASE)
+DURATION_WORD = re.compile(r"\b(?:мин(?:ут[а-яё]*)?|сек(?:унд[а-яё]*)?|час(?:а|ов)?)\b", re.IGNORECASE)
 
 
 STAGE_LABELS = {
@@ -91,11 +93,7 @@ def transport_update(update):
 
 
 def rows_preview(batch, events):
-    technical_duration = {
-        f"{batch.origin}-e{index}"
-        for index, event in enumerate(events, 1)
-        if event["kind"] == "purchase" and met_number(event["duration"]) is None
-    }
+    technical_duration = technical_purchase_events(batch.origin, events)
     lines = []
     for row in batch.rows:
         date, clock, summary, action, quantity, unit, duration = row[:7]
@@ -195,7 +193,8 @@ def preview(bot, message, update_id):
         "previous_question": None, "actions": [[key, *row[1:3]] for key, row in actions.items()],
     }
     revision_context = {}
-    needs_time_evidence = not image and single_rub_receipt_total(text) is None
+    plain_receipt_total = single_rub_receipt_total(text) if not image else None
+    needs_time_evidence = not image and plain_receipt_total is None
     schema = RECEIPT_PLAN_SCHEMA if image else TEXT_REPLAY_SCHEMA if needs_time_evidence else PLAN_SCHEMA
     for attempt in range(1, DIARY_REVIEW_ATTEMPTS + 1):
         if bot.allow_model():
@@ -207,6 +206,10 @@ def preview(bot, message, update_id):
                 verify_text_time(plan, text)
             if not image:
                 remove_retracted_exercises(plan, text)
+            if plain_receipt_total is not None and not DURATION_WORD.search(text):
+                for event in plan["events"]:
+                    if event["kind"] == "purchase" and event["duration"] == 1:
+                        event["duration"] = None
             if plan["decision"] == "query":
                 return "Распознан вопрос к БАЗЕ. Поиск по рабочим записям в учебном режиме отключён."
             if plan["decision"] not in {"record", "clarify", "ignore"}:
@@ -217,6 +220,9 @@ def preview(bot, message, update_id):
                 update_id, bot.owner, plan, "replay", stamp, stamp, text, plan.get("extracted") or "",
                 actions, None, revision)
             table = table_for_receipt(plan, decision, batch) if image else None
+            if batch and not image:
+                # The reviewer can write the response directly from checked rows.
+                draft = ""
         if bot.allow_model():
             return "Этап: независимая сверка черновика. Проверяющая модель сейчас недоступна."
         public_issues = []

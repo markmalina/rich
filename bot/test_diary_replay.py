@@ -82,6 +82,7 @@ class DiaryReplayTest(unittest.TestCase):
         self.assertNotIn("Действующее правило Rich.", review_instructions)
         candidate = self.critic.plan.call_args.args[1]
         self.assertEqual(candidate["text"], self.source)
+        self.assertEqual(candidate["proposed_reply"], "")
         self.assertIs(candidate["replay"], True)
         row = candidate["planned_rows"][0]
         self.assertEqual((row["quantity"], row["unit"]), (13, "повт."))
@@ -233,7 +234,7 @@ class DiaryReplayTest(unittest.TestCase):
 
     def test_one_text_receipt_drops_duplicate_debit_before_independent_review(self):
         purchase = event("purchase", summary="Купила сок", resource="Сок", party="Магазин",
-                         amount=49.20, currency="RUB", quantity=1, unit="бутылка")
+                         amount=49.20, currency="RUB", quantity=1, unit="бутылка", duration=1)
         repeated_payment = {**purchase, "summary": "Оплата покупки сока", "quantity": -1}
         expense = event("expense", summary="Оплата чека", party="Магазин", amount=49.20, currency="RUB")
         self.model.plan.return_value = plan("record", events=[purchase, repeated_payment, expense])
@@ -241,8 +242,10 @@ class DiaryReplayTest(unittest.TestCase):
         self.submit("/replay 2026-10-13 06:47 Купила бутылку сока. По кассовому чеку от 13.10 итог 49,20 ₽.")
         rows = self.critic.plan.call_args.args[1]["planned_rows"]
         self.assertEqual([(r["action"], r["quantity"]) for r in rows], [("Приобретение", 1), ("Оплата", -49.20)])
+        self.assertEqual([r["duration_minutes"] for r in rows], ["", ""])
         self.assertNotIn("time_source", self.model.plan.call_args.args[2]["properties"]["events"]["items"]["properties"])
         self.assertEqual(self.telegram.message.call_args.args[1].count(" · Оплата · "), 1)
+        self.assertEqual(self.telegram.message.call_args.args[1].count("1 мин по схеме учёта"), 2)
 
     def test_model_and_preparation_failures_have_distinct_stages(self):
         self.model.plan.side_effect = ProviderError("OpenAI", "invalid response")

@@ -7,7 +7,7 @@ from decimal import Decimal
 import json
 import re
 
-from .ledger import strict_object, value_at
+from .ledger import strict_object, technical_purchase_events, value_at
 from .providers import ProviderError
 
 
@@ -119,7 +119,7 @@ class DiaryReviewer:
         self.instructions = instructions
 
     @staticmethod
-    def describe(rows, actions, fallback):
+    def describe(rows, actions, fallback, technical_duration=()):
         details = []
         for row in rows:
             date, clock, summary, action, quantity, unit, duration, met, _, weight, _, event_id, resource, account, party = (
@@ -128,7 +128,8 @@ class DiaryReviewer:
             details.append({
                 "date": date, "time": clock, "time_defaulted": f"|{event_id}|" in fallback,
                 "summary": summary, "action": action, "category": value_at(actions.get(action, []), 1),
-                "quantity": quantity, "unit": unit, "duration_minutes": duration, "met": met,
+                "quantity": quantity, "unit": unit,
+                "duration_minutes": "" if event_id in technical_duration else duration, "met": met,
                 "body_weight_kg": weight, "resource": resource, "account": account, "party": party,
             })
         return details
@@ -152,9 +153,10 @@ class DiaryReviewer:
             if checked["verdict"] == "accept":
                 return draft, ""
             return "", self.feedback(checked, on_revision, "source")
+        technical_duration = technical_purchase_events(batch.origin, plan["events"]) if replay and batch else ()
         candidate = self.check(rules, {
             **source, "phase": "before_write", "decision": decision, "proposed_reply": draft,
-            "planned_rows": self.describe(batch.rows, actions, batch.fallback) if batch else [],
+            "planned_rows": self.describe(batch.rows, actions, batch.fallback, technical_duration) if batch else [],
             "proposed_receipt_table": receipt_table,
             **({"replay": True} if replay else {}),
         }, image=image)
