@@ -140,13 +140,13 @@ def preview(bot, message, update_id):
         "has_image": bool(image), "sent_at_msk": stamp.isoformat(), "received_at_msk": stamp.isoformat(),
         "previous_question": None, "actions": [[key, *row[1:3]] for key, row in actions.items()],
     }
-    feedback = ""
+    revision_context = {}
     schema = RECEIPT_PLAN_SCHEMA if image else PLAN_SCHEMA
     for attempt in range(1, DIARY_REVIEW_ATTEMPTS + 1):
         if bot.allow_model():
             return "Этап: разбор исходного сообщения. Планировщик сейчас недоступен."
         with replay_step("plan"):
-            request = {**payload, "review_feedback": feedback} if feedback else payload
+            request = {**payload, **revision_context}
             plan = bot.model.plan(instructions, request, schema, image)
             if plan["decision"] == "query":
                 return "Распознан вопрос к БАЗЕ. Поиск по рабочим записям в учебном режиме отключён."
@@ -167,6 +167,10 @@ def preview(bot, message, update_id):
                 image=image, receipt_table=table, on_revision=public_issues.append, replay=True)
         if not feedback:
             break
+        revision_context = {
+            "review_feedback": feedback,
+            "previous_draft": {"decision": plan["decision"], "events": plan["events"]},
+        }
     else:
         body = f"Этап: независимая сверка черновика. Разбор не согласован после {attempt} попыток."
         if public_issues:
