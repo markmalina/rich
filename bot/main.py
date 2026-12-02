@@ -21,7 +21,7 @@ from .coaching import Coaching
 from .demo_checkout import DemoCheckout
 from .diary_answers import QuestionNeedsRevision, answer_question, plan_question
 from .diary_query import read_diary_evidence
-from .diary_review import DiaryAudits, DiaryReviewer
+from .diary_review import DIARY_REVIEW_ATTEMPTS, DiaryAudits, DiaryReviewer
 from .event_write import EVENTS, INBOX, EventWrite, EventWrites, inbox_index, row_fingerprints, stored_events
 from .group_face import GroupFace
 from .group_telegram import UPDATE_TYPES, GroupTelegram
@@ -59,7 +59,6 @@ TELEGRAM_INCIDENT_PAUSED = False
 LEDGER_REQUIRED = ("TRACKER_SPREADSHEET_ID",)
 LEDGER_UNAVAILABLE = "Запись в «БАЗУ» пока недоступна. Пришли сообщение заново после её подключения."
 EVENT_UNCONFIRMED = "Входящее сохранено. Запись в «События» ещё проверяю."
-DIARY_REVIEW_ATTEMPTS = 3
 PRIVATE_INBOX_ATTEMPTS = 3
 EVENT_EXISTS = "С этим входящим уже связаны записи в «БАЗЕ»."
 MODEL_UNAVAILABLE = "Входящее сохранено. ИИ сейчас недоступен. Для ручной записи ответь на исходное сообщение командой /record."

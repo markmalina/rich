@@ -3,10 +3,12 @@
 
 """Private, stateless preview of a historical diary input."""
 
+from contextlib import contextmanager
 import datetime as dt
 import logging
 import re
 
+from .diary_review import DIARY_REVIEW_ATTEMPTS
 from .ledger import MOSCOW, PLAN_SCHEMA, action_catalog
 from .providers import ProviderError, RecipientUnavailable, TelegramAccessRevoked, TelegramFloodWait, TelegramPollConflict
 from .receipt_table import RECEIPT_PLAN_SCHEMA, plain_receipt, table_for_receipt
@@ -17,6 +19,44 @@ REQUEST = re.compile(r"/replay(?:@KatrinMalinBot)?\s+([0-9]{4}-[0-9]{2}-[0-9]{2}
                      re.IGNORECASE | re.DOTALL)
 TITLE = "Учебный разбор · БАЗА без изменений"
 HELP = "Пришли /replay ГГГГ-ММ-ДД ЧЧ:ММ и исходный текст. Для одного фото укажи команду и время в подписи. Время московское."
+
+
+STAGE_LABELS = {
+    "photo": "получение фото",
+    "rules": "чтение правил и справочника",
+    "plan": "разбор исходного сообщения",
+    "rows": "подготовка строк",
+    "review": "независимая сверка черновика",
+}
+
+
+class ReplayFailure(Exception):
+    def __init__(self, stage, reason, message):
+        super().__init__(message)
+        self.stage = stage
+        self.reason = reason
+
+
+@contextmanager
+def replay_step(stage):
+    try:
+        yield
+    except (TelegramAccessRevoked, TelegramPollConflict, TelegramFloodWait, RecipientUnavailable):
+        raise
+    except ProviderError as error:
+        if error.provider == "Telegram" and error.status == 429:
+            raise
+        if error.status in ("invalid response", "no plan"):
+            reason, message = "no_result", "Модель не вернула пригодный ответ."
+        elif error.status == 429:
+            reason, message = "rate_limit", "Сервис ограничил частоту запросов."
+        elif error.status in (401, 403):
+            reason, message = "access", "Сервис отклонил доступ."
+        else:
+            reason, message = "provider_error", "Сервис не подтвердил результат."
+        raise ReplayFailure(stage, reason, message) from None
+    except (ValueError, OverflowError, TypeError, KeyError, OSError):
+        raise ReplayFailure(stage, "invalid_data", "Не удалось обработать данные на этом этапе.") from None
 
 
 def command(message):
@@ -79,38 +119,54 @@ def preview(bot, message, update_id):
     image = None
     if photos := message.get("photo"):
         photo = photos[-1]
-        data = bot.telegram.media(photo["file_id"], photo.get("file_size"))
+        with replay_step("photo"):
+            data = bot.telegram.media(photo["file_id"], photo.get("file_size"))
         if not data.startswith(b"\xff\xd8\xff"):
             return "Формат фотографии не подтверждён."
         image = (data, "image/jpeg")
 
-    revision, instructions = bot.diary_instructions()
-    actions = action_catalog(bot.sheets.read("'Действия'!A2:G"))
+    with replay_step("rules"):
+        revision, instructions = bot.diary_instructions()
+        actions = action_catalog(bot.sheets.read("'Действия'!A2:G"))
     payload = {
         "channel": "private", "assistant": bot.agent_name, "text": text, "transcript": "",
         "has_image": bool(image), "sent_at_msk": stamp.isoformat(), "received_at_msk": stamp.isoformat(),
         "previous_question": None, "actions": [[key, *row[1:3]] for key, row in actions.items()],
     }
-    if bot.allow_model():
-        return "Планировщик сейчас недоступен."
-    plan = bot.model.plan(instructions, payload, RECEIPT_PLAN_SCHEMA if image else PLAN_SCHEMA, image)
-    if plan["decision"] == "query":
-        return "Распознан вопрос к БАЗЕ. Поиск по рабочим записям в учебном режиме отключён."
-    if plan["decision"] not in {"record", "clarify", "ignore"}:
-        return "Решение планировщика не распознано."
-    # prepare_plan only constructs rows for these decisions. No staging, audit or delivery state.
-    batch, draft, _, decision = bot.prepare_plan(
-        update_id, bot.owner, plan, "replay", stamp, stamp, text, plan.get("extracted") or "",
-        actions, None, revision)
-    table = table_for_receipt(plan, decision, batch) if image else None
-    if bot.allow_model():
-        return "Проверяющая модель сейчас недоступна."
-    public_issues = []
-    reply, feedback = bot.diary_reviewer.review(payload, plan, decision, batch, draft, actions, instructions,
-                                               image=image, receipt_table=table, on_revision=public_issues.append)
-    if feedback:
-        body = "Проверяющая модель отклонила предложенный разбор."
-        return body + ("\nЗамечание к черновику\n«" + public_issues[0] + "»" if public_issues else "")
+    feedback = ""
+    schema = RECEIPT_PLAN_SCHEMA if image else PLAN_SCHEMA
+    for attempt in range(1, DIARY_REVIEW_ATTEMPTS + 1):
+        if bot.allow_model():
+            return "Этап: разбор исходного сообщения. Планировщик сейчас недоступен."
+        with replay_step("plan"):
+            request = {**payload, "review_feedback": feedback} if feedback else payload
+            plan = bot.model.plan(instructions, request, schema, image)
+            if plan["decision"] == "query":
+                return "Распознан вопрос к БАЗЕ. Поиск по рабочим записям в учебном режиме отключён."
+            if plan["decision"] not in {"record", "clarify", "ignore"}:
+                return "Этап: разбор исходного сообщения. Решение планировщика не распознано."
+        with replay_step("rows"):
+            # Preparation constructs rows in memory and does not stage a write.
+            batch, draft, _, decision = bot.prepare_plan(
+                update_id, bot.owner, plan, "replay", stamp, stamp, text, plan.get("extracted") or "",
+                actions, None, revision)
+            table = table_for_receipt(plan, decision, batch) if image else None
+        if bot.allow_model():
+            return "Этап: независимая сверка черновика. Проверяющая модель сейчас недоступна."
+        public_issues = []
+        with replay_step("review"):
+            reply, feedback = bot.diary_reviewer.review(
+                payload, plan, decision, batch, draft, actions, instructions,
+                image=image, receipt_table=table, on_revision=public_issues.append)
+        if not feedback:
+            break
+    else:
+        body = f"Этап: независимая сверка черновика. Разбор не согласован после {attempt} попыток."
+        if public_issues:
+            body += "\nЗамечание к черновику\n«" + public_issues[0] + "»"
+        if batch:
+            body += "\n\nОтклонённый черновик строк\n" + rows_preview(batch)
+        return body
     if batch:
         details = "Предложенные строки\n" + rows_preview(batch)
     elif decision == "clarify":
@@ -149,12 +205,9 @@ def respond(bot, update):
             body = preview(bot, message, update_id)
         except (TelegramAccessRevoked, TelegramPollConflict, TelegramFloodWait, RecipientUnavailable):
             raise
-        except ProviderError as error:
-            if error.provider == "Telegram" and error.status == 429:
-                raise
-            body = "Не удалось получить подтверждённый разбор."
-        except (ValueError, OverflowError, TypeError, KeyError, OSError):
-            body = "Не удалось получить подтверждённый разбор."
+        except ReplayFailure as error:
+            logging.warning("Diary replay: update=%s stage=%s reason=%s", update_id, error.stage, error.reason)
+            body = f"Этап: {STAGE_LABELS[error.stage]}. {error}"
         if len(body) > 3700:
             body = body[:3600] + "\n… Показана часть результата."
         bot.replay_reply = source_id, TITLE + "\n" + body
