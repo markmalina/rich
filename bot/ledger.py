@@ -312,6 +312,8 @@ def ledger_rows(events, origin, received, actions, default_weight, *, source_tex
             raise Clarification("Какое действие записать?")
         if action in FINANCIAL_LABELS or action == "Расход калорий":
             raise Clarification("Уточни, что произошло и какую сумму или действие нужно учесть.")
+        if event["quantity"] is None and value_at(actions.get(action, []), 1) == "Приём пищи":
+            units = ""
         exercise = value_at(actions.get(action, []), 6) == "Физические упражнения"
         met = met_number(event["met"]) if exercise else None
         weight = met_number(event["body_weight_kg"]) if exercise else None

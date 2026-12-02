@@ -249,8 +249,8 @@ class DiaryReplayTest(unittest.TestCase):
         ])
         self.submit("/replay 2026-10-13 06:47 Купила 300 г орехов, поела, остаток 225 г вместе с пакетом.")
         rows = self.critic.plan.call_args.args[1]["planned_rows"]
-        self.assertEqual([(row["action"], row["quantity"]) for row in rows],
-                         [("Приобретение", 300), ("Завтрак", "")])
+        self.assertEqual([(row["action"], row["quantity"], row["unit"]) for row in rows],
+                         [("Приобретение", 300, "г"), ("Завтрак", None, "")])
         self.assertIn("масса пустого пакета неизвестна", self.telegram.message.call_args.args[1])
 
     def test_purchase_preview_distinguishes_technical_and_reported_minutes(self):

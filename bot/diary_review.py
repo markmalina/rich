@@ -137,7 +137,7 @@ class DiaryReviewer:
             details.append({
                 "date": date, "time": None if text_replay and defaulted else clock, "time_defaulted": defaulted,
                 "summary": summary, "action": action, "category": value_at(actions.get(action, []), 1),
-                "quantity": quantity, "unit": unit,
+                "quantity": None if quantity == "" else quantity, "unit": unit,
                 "duration_minutes": "" if event_id in technical_duration else duration, "met": met,
                 "body_weight_kg": weight, "resource": resource, "account": account, "party": party,
             })
