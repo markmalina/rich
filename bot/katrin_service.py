@@ -360,6 +360,15 @@ def run_personal_route(env, mode):
     profile = env.get("TRACKER_OWNER_ID", "")
     since = env.get("KATRIN_PERSONAL_START_AT", "")
     test_text = env.get("KATRIN_PERSONAL_TEST_TEXT") if mode == "closed" else None
+    if mode == "closed" and (messages := env.get("KATRIN_PERSONAL_TEST_MESSAGES")):
+        try:
+            parsed = json.loads(messages)
+        except ValueError:
+            return "configuration_required"
+        if (not isinstance(parsed, list) or not 1 <= len(parsed) <= 16
+                or any(not isinstance(item, str) or not item.strip() or len(item) > 3000 for item in parsed)):
+            return "configuration_required"
+        test_text = tuple(parsed)
     expected = env.get(BOT_USERNAME, "").strip().removeprefix("@").casefold()
     if (expected != MAIN_BOT or env.get(ACTIVE_BOT) != MAIN_BOT
             or not re.fullmatch(r"[1-9][0-9]{0,17}", profile)
@@ -397,7 +406,11 @@ def run_personal_route(env, mode):
                         break
 
             try:
+                from .personal_intake import PersonalHealth
+
                 sheets = ScriptSheets(session, env["KATRIN_PRECHECK_BRIDGE_URL"], env["KATRIN_PRECHECK_BRIDGE_TOKEN"], target)
+                health = PersonalHealth()
+                sheets.on_success = health.google_success
                 telegram = Telegram(telegram_session, env[KATRIN_TOKEN], state_dir=root)
                 database = data / "bot.sqlite"
                 saved_bot, pending = saved_startup_cards(database, int(profile), target, int(since), test_text)
@@ -436,11 +449,12 @@ def run_personal_route(env, mode):
                     bot.diary_reviewer = DiaryReviewer(review_model, review_prompt + "\n\n" + event_rules,
                                                        text_replay_instructions=text_replay_review)
                     bot.diary_audits = DiaryAudits(bot.db)
-                    if mode == "live":
-                        feedback_prompt = (worker.ROOT / "tracking" / "diary-feedback-prompt.md").read_text(
-                            encoding="utf-8")
-                        bot.diary_learning = DiaryLearning(bot, review_model, feedback_prompt,
-                                                           root / "shared-diary-rules.sqlite")
+                    feedback_prompt = (worker.ROOT / "tracking" / "diary-feedback-prompt.md").read_text(
+                        encoding="utf-8")
+                    rules_directory = root if mode == "live" else data
+                    bot.diary_learning = DiaryLearning(bot, review_model, feedback_prompt,
+                                                       rules_directory / "shared-diary-rules.sqlite")
+                    bot.personal_health = health
                     bot.instructions = event_rules + "\n\n" + bot.instructions
                     bot.bind_telegram_sources(account["id"], "bot")
                     destination = [int(profile), target]

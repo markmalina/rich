@@ -174,6 +174,15 @@ class DiaryLearningTest(unittest.TestCase):
         self.assertEqual(_event_clock_basis(self.active_event(), {row[0]: row for row in rows}),
                          "Время сообщения, время события неизвестно")
 
+    def test_adjacent_plain_feedback_uses_one_confirmed_recent_event_only(self):
+        self.bot.diary_learning.remember_reply(11, "tg-7-10")
+        self.critic.plan.return_value = decision("record", row=1, field="quantity", value="12", evidence="12")
+        self.assertIn("Ответь на исходное сообщение", self.send("Исправь на 12", number=12))
+        self.assertEqual(self.active_event()[4], 16)
+        self.sheets.events.pop(1)
+        self.assertIn("Стало — 12 повт.", self.send("Нет, было 12", number=13))
+        self.assertEqual(self.active_event()[4], 12)
+
     def test_shared_activation_uses_only_synthetic_rules_and_examples(self):
         self.critic.plan.return_value = decision("shared", shared_code="intent_is_not_event",
                                                 evidence="план отдельный", rule="Закрытая фраза")

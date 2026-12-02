@@ -341,6 +341,7 @@ class ScriptSheets:
         self.url = url
         self.token = token
         self.spreadsheet_id = spreadsheet_id
+        self.on_success = None
 
     def exchange(self, operation, phase, method, url, **kwargs):
         try:
@@ -377,6 +378,8 @@ class ScriptSheets:
             code = result.get("error") if isinstance(result, dict) else None
             status = codes.get(code, "unspecified") if isinstance(code, str) else "unspecified"
             raise self.rejected(operation, "response", f"operation rejected ({status})")
+        if self.on_success is not None:
+            self.on_success()
         return result
 
     def read(self, area):

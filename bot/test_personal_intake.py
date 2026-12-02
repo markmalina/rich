@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 
 from contextlib import nullcontext
+import datetime as dt
 from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
@@ -10,8 +11,9 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
-from .main import Bot, retryable
-from .personal_intake import PersonalIntake
+from .ledger import MOSCOW
+from .main import Bot, accepts_personal_message, retryable
+from .personal_intake import PersonalHealth, PersonalIntake
 from .providers import ProviderError, TelegramAccessRevoked, TelegramFloodWait, TelegramPollConflict
 
 
@@ -64,6 +66,33 @@ class PersonalIntakeTest(unittest.TestCase):
         self.assertNotIn("reply_to_message", ordinary["message"])
         self.assertNotIn("quote", ordinary["message"])
         self.assertFalse(any(call.args[0] == 10 for call in self.bot.live_progress.ack.call_args_list))
+
+    def test_closed_matrix_accepts_only_listed_examples_and_anchored_voice_from_owner(self):
+        selected = ("check-01", "check-02")
+        message = update(10, text="check-01")["message"]
+        self.assertTrue(accepts_personal_message(7, message, 100, selected))
+        self.assertFalse(accepts_personal_message(7, message, 102, selected))
+        voice = update(13, text=None)["message"]
+        voice.update(voice={"file_id": "sample"}, reply_to_message=message)
+        self.assertTrue(accepts_personal_message(7, voice, 100, selected))
+        self.assertFalse(accepts_personal_message(7, voice, 100, "check-01"))
+        voice["reply_to_message"] = {**message, "from": {"id": 8}}
+        self.assertFalse(accepts_personal_message(7, voice, 100, selected))
+
+    def test_health_reports_provider_times_and_oldest_pending_receipt_without_payload(self):
+        db = self.bot.db
+        db.execute("CREATE TABLE personal_intake (id INTEGER PRIMARY KEY, payload TEXT NOT NULL)")
+        now = dt.datetime(2026, 12, 2, 15, 55, tzinfo=MOSCOW)
+        db.execute("INSERT INTO personal_intake VALUES (10, 'private fixture')")
+        db.execute("INSERT INTO receipts VALUES (10, ?)", ((now - dt.timedelta(minutes=4)).isoformat(),))
+        health = PersonalHealth()
+        health.google_at = now - dt.timedelta(minutes=2)
+        health.telegram_at = now - dt.timedelta(seconds=5)
+        summary = health.summary(db, now)
+        self.assertIn("Telegram — 02.12 15:54:55 МСК", summary)
+        self.assertIn("БАЗЫ — 02.12 15:53:00 МСК", summary)
+        self.assertIn("В очереди — 1, старейшее 4 мин", summary)
+        self.assertNotIn("private fixture", summary)
 
     def test_uncertain_reply_does_not_add_a_notice_before_the_next_command(self):
         db = self.bot.db
