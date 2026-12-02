@@ -114,19 +114,21 @@ def public_quantity_issue(candidate, request, batch):
 
 
 class DiaryReviewer:
-    def __init__(self, model, instructions):
+    def __init__(self, model, instructions, *, text_replay_instructions=None):
         self.model = model
         self.instructions = instructions
+        self.text_replay_instructions = text_replay_instructions
 
     @staticmethod
-    def describe(rows, actions, fallback, technical_duration=()):
+    def describe(rows, actions, fallback, technical_duration=(), *, text_replay=False):
         details = []
         for row in rows:
             date, clock, summary, action, quantity, unit, duration, met, _, weight, _, event_id, resource, account, party = (
                 value_at(row, index) for index in range(15)
             )
+            defaulted = f"|{event_id}|" in fallback
             details.append({
-                "date": date, "time": clock, "time_defaulted": f"|{event_id}|" in fallback,
+                "date": date, "time": None if text_replay and defaulted else clock, "time_defaulted": defaulted,
                 "summary": summary, "action": action, "category": value_at(actions.get(action, []), 1),
                 "quantity": quantity, "unit": unit,
                 "duration_minutes": "" if event_id in technical_duration else duration, "met": met,
@@ -154,9 +156,11 @@ class DiaryReviewer:
                 return draft, ""
             return "", self.feedback(checked, on_revision, "source")
         technical_duration = technical_purchase_events(batch.origin, plan["events"]) if replay and batch else ()
+        rows = self.describe(batch.rows, actions, batch.fallback, technical_duration,
+                             text_replay=replay and not image) if batch else []
         candidate = self.check(rules, {
             **source, "phase": "before_write", "decision": decision, "proposed_reply": draft,
-            "planned_rows": self.describe(batch.rows, actions, batch.fallback, technical_duration) if batch else [],
+            "planned_rows": rows,
             "proposed_receipt_table": receipt_table,
             **({"replay": True} if replay else {}),
         }, image=image)
@@ -206,7 +210,8 @@ class DiaryReviewer:
         return MISSING_REPLY_GUIDANCE[plan["next_step"]]
 
     def check(self, rules, payload, *, image=None):
-        instructions = self.instructions + "\n\n## Действующие правила\n\n" + rules
+        instructions = self.text_replay_instructions if payload.get("replay") and not image else None
+        instructions = (instructions or self.instructions) + "\n\n## Действующие правила\n\n" + rules
         if payload.get("unconfirmed_answer"):
             instructions = UNCONFIRMED_REVIEW
             payload = {key: value for key, value in payload.items()

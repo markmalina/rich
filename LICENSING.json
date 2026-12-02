@@ -94,6 +94,7 @@
     "tracking/assistant-prompt.md": "CC-BY-SA-4.0",
     "tracking/bootstrap.py": "AGPL-3.0-only",
     "tracking/diary-prompt.md": "CC-BY-SA-4.0",
+    "tracking/diary-replay-review-prompt.md": "CC-BY-SA-4.0",
     "tracking/diary-review-prompt.md": "CC-BY-SA-4.0",
     "tracking/rules_migration.py": "AGPL-3.0-only",
     "tracking/event-rules.md": "CC-BY-SA-4.0",
