@@ -181,13 +181,20 @@ def met_number(value):
     return result if math.isfinite(result) and result > 0 else None
 
 
-def duplicate_receipt_payments(events, text):
-    """Identify a second representation of the one explicitly reported receipt."""
+def single_rub_receipt_total(text):
     totals = RECEIPT_TOTAL_RUB.findall(text)
     if len(totals) != 1 or len(RECEIPT_WORD.findall(text)) != 1:
-        return set()
+        return None
     total = Decimal(totals[0].replace(",", "."))
-    if sum(Decimal(value.replace(",", ".")) == total for value in AMOUNT_RUB.findall(text)) != 1:
+    if sum(Decimal(value.replace(",", ".")) == total for value in AMOUNT_RUB.findall(text)) == 1:
+        return total
+    return None
+
+
+def duplicate_receipt_payments(events, text):
+    """Identify a second representation of the one explicitly reported receipt."""
+    total = single_rub_receipt_total(text)
+    if total is None:
         return set()
 
     matching = [
