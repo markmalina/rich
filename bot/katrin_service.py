@@ -15,6 +15,7 @@ from threading import Event
 from time import sleep
 
 from . import katrin_preflight, main as worker
+from .diary_learning import DiaryLearning
 from .diary_review import DiaryAudits, DiaryReviewer
 from .live_progress import ProgressCard
 from .onboarding import OAUTH_KEYS
@@ -435,6 +436,11 @@ def run_personal_route(env, mode):
                     bot.diary_reviewer = DiaryReviewer(review_model, review_prompt + "\n\n" + event_rules,
                                                        text_replay_instructions=text_replay_review)
                     bot.diary_audits = DiaryAudits(bot.db)
+                    if mode == "live":
+                        feedback_prompt = (worker.ROOT / "tracking" / "diary-feedback-prompt.md").read_text(
+                            encoding="utf-8")
+                        bot.diary_learning = DiaryLearning(bot, review_model, feedback_prompt,
+                                                           root / "shared-diary-rules.sqlite")
                     bot.instructions = event_rules + "\n\n" + bot.instructions
                     bot.bind_telegram_sources(account["id"], "bot")
                     destination = [int(profile), target]

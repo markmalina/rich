@@ -28,6 +28,10 @@ function fixture(bound, readValues = [['verified']], titles = ['Входящие
     },
     update(...args) {
       calls.push(['update', ...args]);
+      const manifest = /^('(?:Манифест|Правило)'!)A([0-9]+):C[0-9]+$/.exec(args[2]);
+      if (manifest && !Array.isArray(readValues)) {
+        readValues[manifest[1] + 'A7:D50'][Number(manifest[2]) - 7] = args[0].values[0];
+      }
     },
   };
   const properties = {RX_BRIDGE_TOKEN: token, RX_SPREADSHEET_ID: id, RX_BOUND_SPREADSHEET_IDS: bound};
@@ -83,6 +87,23 @@ test('writes as literal data and rejects a write to the header', () => {
   assert.deepEqual(post({operation: 'update', range: "'Входящие'!F2", rows: [['transcript']]}),
                    {updated_rows: 1});
   assert.equal(calls[1][4].valueInputOption, 'RAW');
+});
+
+test('adds one Manifest rule, verifies it, and stays idempotent on a repeat', () => {
+  const range = "'Манифест'!A7:D50";
+  const values = {[range]: [['Existing', 'keep'], [], ['', '', '', '=1+1']]};
+  const {post, calls} = fixture(undefined, values, ['Манифест', 'Входящие', 'События']);
+  const rows = [['New', '=literal rule', 'rich-feedback-' + 'b'.repeat(32)]];
+  const request = {operation: 'append_manifest_rule', range, rows};
+  assert.deepEqual(post(request), {row: 10});
+  assert.deepEqual(post(request), {row: 10});
+  assert.equal(calls.filter(call => call[0] === 'update').length, 1);
+  const write = calls.find(call => call[0] === 'update');
+  assert.equal(write[3], "'Манифест'!A10:C10");
+  assert.equal(write[4].valueInputOption, 'RAW');
+  assert.deepEqual(values[range][0], ['Existing', 'keep']);
+  assert.deepEqual(post({...request, rows: [['New', 'different', rows[0][2]]]}), {error: 'conflict'});
+  assert.deepEqual(post({...request, range: "'Манифест'!A1:C1"}), {error: 'unsupported operation'});
 });
 
 test('capture is idempotent on a repeated or previously unconfirmed inbox write', () => {

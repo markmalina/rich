@@ -421,6 +421,13 @@ class ScriptSheets:
         if result.get("updated_rows") != len(after):
             raise ProviderError("Apps Script", "diary replacement not confirmed")
 
+    def append_manifest_rule(self, title, rule, operation_id):
+        result = self.call("append_manifest_rule", "'Манифест'!A7:D50", [[title, rule, operation_id]])
+        row = result.get("row")
+        if type(row) is not int or not 7 <= row <= 50:
+            raise ProviderError("Apps Script", "manifest rule row not confirmed")
+        return row
+
 
 class Model:
     def __init__(self, session, key, model, transcribe_model, transcribe_language=None):

@@ -54,6 +54,9 @@ function rxValues_(body, spreadsheet) {
     return rxLocked_(() => rxCaptureInbox_(spreadsheet, range, body.rows[0]));
   }
   if (typeof range !== 'string') return {error: 'unsupported operation'};
+  if (body.operation === 'append_manifest_rule' && range === "'Манифест'!A7:D50") {
+    return rxLocked_(() => rxAppendManifestRule_(spreadsheet, body.rows));
+  }
   const manifestRange = RX_MANIFEST_RANGE.exec(range);
   const oldManifestRequest = body.operation === 'manifest' && range === "'Манифест'!A1:D50";
   if ((body.operation === 'read' && manifestRange) || oldManifestRequest) {
@@ -153,6 +156,37 @@ function rxCaptureInbox_(spreadsheet, range, row) {
   return matches.length === 1 ? {row: matches[0]} : {error: 'conflict'};
 }
 
+function rxAppendManifestRule_(spreadsheet, rows) {
+  if (!rxRows_(rows, 3, 1)) return {error: 'bad request'};
+  const [title, rule, id] = rows[0];
+  if (![title, rule, id].every(value => typeof value === 'string') ||
+      !title.trim() || title.length > 100 || !rule.trim() || rule.length > 500 ||
+      !/^rich-feedback-[a-f0-9]{32}$/.test(id)) return {error: 'bad request'};
+  const {sheets} = Sheets.Spreadsheets.get(spreadsheet, {fields: 'sheets(properties(title))'});
+  const titles = (sheets || []).map(sheet => sheet.properties.title);
+  const name = ['Манифест', 'Правило'].find(candidate => titles.includes(candidate));
+  if (!name) return {error: 'unsupported operation'};
+  const prefix = "'" + name + "'!";
+  const read = option => Sheets.Spreadsheets.Values.get(spreadsheet, prefix + 'A7:D50', {
+    valueRenderOption: option
+  }).values || [];
+  const values = read('UNFORMATTED_VALUE');
+  const saved = values.map((entry, index) => entry[2] === id ? index : -1).filter(index => index >= 0);
+  if (saved.length) {
+    return saved.length === 1 && values[saved[0]][1] === rule ? {row: saved[0] + 7} : {error: 'conflict'};
+  }
+  const same = values.findIndex(entry => entry[1] === rule);
+  if (same >= 0) return {row: same + 7};
+  const occupied = read('FORMULA');
+  const row = Math.max(values.length, occupied.length) + 7;
+  if (row > 50) return {error: 'conflict'};
+  Sheets.Spreadsheets.Values.update({values: rows}, spreadsheet, prefix + 'A' + row + ':C' + row, {
+    valueInputOption: 'RAW'
+  });
+  const verified = read('UNFORMATTED_VALUE')[row - 7] || [];
+  return verified[0] === title && verified[1] === rule && verified[2] === id ? {row} : {error: 'conflict'};
+}
+
 function rxReplaceDiaryEvents_(spreadsheet, payload) {
   if (!payload || !/^tg-[0-9]{1,37}-[0-9]{1,18}$/.test(payload.origin) ||
       typeof payload.fallback !== 'string' || payload.fallback.length > 2000) return {error: 'bad request'};
@@ -160,7 +194,7 @@ function rxReplaceDiaryEvents_(spreadsheet, payload) {
   if (![before, after].every(rows => Array.isArray(rows) && (rows.length === 0 || rxRows_(rows, 15, 40)) &&
       rows.every(row => row[8] === origin && typeof row[11] === 'string' && row[11].startsWith(origin + '-e') &&
         /^[0-9]+$/.test(row[11].slice(origin.length + 2))) &&
-      new Set(rows.map(row => row[11])).size === rows.length)) return {error: 'bad request'};
+      new Set(rows.map(row => JSON.stringify([row[11], row[3]]))).size === rows.length)) return {error: 'bad request'};
 
   const get = range => Sheets.Spreadsheets.Values.get(spreadsheet, range, {
     valueRenderOption: 'UNFORMATTED_VALUE'
