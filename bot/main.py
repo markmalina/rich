@@ -84,7 +84,19 @@ def accepts_personal_message(owner, message, since, test_text=None):
     sent = message.get("date")
     return (chat.get("type") == "private" and type(chat.get("id")) is int and chat["id"] == owner
             and type(author.get("id")) is int and author["id"] == owner and not author.get("is_bot")
-            and type(sent) is int and sent >= since and (test_text is None or message.get("text") == test_text))
+            and type(sent) is int and sent >= since and personal_test_message(message, test_text, owner))
+
+
+def personal_test_message(message, test_text, owner):
+    if test_text is None:
+        return True
+    if isinstance(test_text, str):
+        return message.get("text") == test_text
+    if message.get("text") in test_text or message.get("caption") in test_text:
+        return True
+    reply = message.get("reply_to_message") or {}
+    return bool(message.get("voice") and reply.get("from", {}).get("id") == owner
+                and reply.get("text") in test_text)
 
 
 def verify_ledger_schema(sheets):
@@ -245,6 +257,7 @@ class Bot:
         self.demo_checkout = None
         self.voice_check = None
         self.operations = None
+        self.personal_health = None
         self.rx_acceptance = None
         self.ai_quota = None
         self.rules = None
@@ -1102,7 +1115,11 @@ class Bot:
         response = self.diary_learning.handle(update_id, message, text)
         if response is None:
             return False
-        self.reply(update_id, self.owner, response, self.get("question"))
+        receipt = self.reply(update_id, self.owner, response, self.get("question"))
+        if (isinstance(receipt, dict) and receipt.get("chat", {}).get("id") == self.owner
+                and type(receipt.get("message_id")) is int and receipt["message_id"] > 0
+                and response.startswith(("Исправила запись", "Отменила поправку"))):
+            self.diary_learning.remember_reply(receipt["message_id"], self.source_id(self.owner, message["message_id"]))
         return True
 
     def handle(self, update_id, message, received):
@@ -1117,6 +1134,8 @@ class Bot:
                     status = "Telegram подключён. Проверить доступ к «БАЗЕ» или её схему сейчас не удалось."
                 else:
                     status = "Telegram подключён. Читаю «БАЗУ», заголовки совпадают со схемой Rich."
+            if self.personal_health is not None:
+                status += "\n" + self.personal_health.summary(self.db)
             self.telegram.message(chat, status)
             return
         if self.sheets is None:
@@ -1890,9 +1909,10 @@ class Bot:
             ])
         if settled_origin is not None:
             self.event_writes.finish(chat, settled_origin)
-        self.telegram.message(chat, text)
+        receipt = self.telegram.message(chat, text)
         if self.diary_audits is not None and chat == self.owner:
             self.put("response", {"update": update, "text": text, "settled_origin": settled_origin, "sent": True})
+        return receipt
 
 
 def main():

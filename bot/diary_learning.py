@@ -50,6 +50,10 @@ FUTURE_RULE = re.compile(
 )
 FOLLOW_UP = "Ответь на исходное сообщение или моё подтверждение и скажи, что именно изменить."
 UNDO = re.compile(r"(?:/undo|отмени(?: последнюю)? поправку)[.!]?", re.IGNORECASE)
+RECENT_CORRECTION = re.compile(
+    r"^(?:исправь\b|поправь\b|нет[,\s]+(?:я\s+)?(?:был[оаи]?|сделал[аи]?|"
+    r"пробежал[аи]?|прош[ёе]л|съел[аи]?|выпил[аи]?)\b)", re.IGNORECASE,
+)
 REVISION_MARKER = "Версия поправки Дневника"
 
 # Runtime promotion stores only a code. The rules and regression inputs are
@@ -209,6 +213,28 @@ class DiaryLearning:
             return row[0] if row else None
         return None
 
+    def recent_source(self, message):
+        message_id = message.get("message_id")
+        if type(message_id) is not int:
+            return None
+        recent = self.bot.db.execute("""
+            SELECT origin FROM diary_feedback_replies WHERE message_id BETWEEN ? AND ?
+            GROUP BY origin ORDER BY MAX(message_id) DESC
+        """, (message_id - 6, message_id - 1)).fetchall()
+        if not recent:
+            return None
+        sources = [source for (source,) in recent]
+        history = self.bot.sheets.read("'События'!A2:O")
+        observed = {value_at(row, 8): set() for row in history if value_at(row, 8) in sources}
+        for row in history:
+            if value_at(row, 8) in observed and value_at(row, 11):
+                observed[value_at(row, 8)].add(value_at(row, 11))
+        seen_ids = set().union(*observed.values())
+        active = [row for row in current_events(history) if value_at(row, 11) in seen_ids]
+        if len(active) != 1:
+            return None
+        return next((source for source in sources if value_at(active[0], 11) in observed.get(source, ())), None)
+
     def handle(self, update_id, message, text):
         signature = text.strip()
         undo = bool(UNDO.fullmatch(signature))
@@ -216,9 +242,13 @@ class DiaryLearning:
             return None
         marked = undo or FEEDBACK.match(signature)
         source = self.source_for(message)
+        previous = self.bot.get("question")
+        recent = RECENT_CORRECTION.match(signature)
+        if recent and not source and not message.get("reply_to_message") and not previous:
+            source = self.recent_source(message)
+            marked = True
         if not marked and not source:
             return None
-        previous = self.bot.get("question")
         if not marked and previous and previous.get("origin") == source:
             return None
         saved = self.bot.db.execute("SELECT source, plan, response FROM diary_feedback WHERE update_id=?",

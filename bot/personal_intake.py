@@ -15,6 +15,41 @@ from .providers import ProviderError, TelegramAccessRevoked, TelegramFloodWait, 
 
 
 QUEUE_EDIT_INTERVAL = 1.0
+STATUS_INTERVAL = 120
+
+
+class PersonalHealth:
+    def __init__(self):
+        self.telegram_at = None
+        self.google_at = None
+        self.reported_at = None
+
+    def google_success(self):
+        self.google_at = dt.datetime.now(MOSCOW)
+
+    def telegram_success(self, db):
+        now = dt.datetime.now(MOSCOW)
+        self.telegram_at = now
+        if self.reported_at is None or (now - self.reported_at).total_seconds() >= STATUS_INTERVAL:
+            self.reported_at = now
+            logging.info("Катрин · %s", self.summary(db, now))
+
+    def summary(self, db, now=None):
+        now = now or dt.datetime.now(MOSCOW)
+        pending, oldest = db.execute("""
+            SELECT COUNT(*), MIN(receipts.received)
+            FROM personal_intake LEFT JOIN receipts ON receipts.id = personal_intake.id
+        """).fetchone()
+        age = ""
+        if oldest:
+            seconds = max(0, int((now - dt.datetime.fromisoformat(oldest)).total_seconds()))
+            age = f", старейшее {seconds // 60} мин"
+
+        def display(stamp):
+            return stamp.strftime("%d.%m %H:%M:%S") + " МСК" if stamp else "ожидаю проверку"
+
+        return (f"Последний опрос Telegram — {display(self.telegram_at)}. "
+                f"Последний ответ БАЗЫ — {display(self.google_at)}. В очереди — {pending}{age}.")
 
 
 class PersonalIntake:
@@ -190,6 +225,8 @@ class PersonalIntake:
                     if first_poll:
                         logging.info("Telegram API: опрос обновлений подтверждён")
                         first_poll = False
+                    if self.bot.personal_health is not None:
+                        self.bot.personal_health.telegram_success(db)
                     retry_used = False
                     if updates and not self.stopping.is_set():
                         cursor = self._store(db, updates)
