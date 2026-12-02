@@ -35,6 +35,26 @@ REVIEW_SCHEMA = strict_object({
     "source_quantity": {"type": ["number", "null"]},
 })
 
+REPLAY_REVIEW_FIELDS = {
+    "action": "действие", "quantity": "количество", "unit": "единица", "time": "дата и время",
+    "summary": "описание", "party": "контрагент", "payment": "оплата", "manifest": "Манифест",
+    "reply": "текст ответа",
+}
+REPLAY_REVIEW_SCHEMA = strict_object({
+    **REVIEW_SCHEMA["properties"],
+    "revised_field": {"type": "string", "enum": ["none", *REPLAY_REVIEW_FIELDS]},
+    "source_excerpt": {"type": ["string", "null"]},
+})
+
+
+def replay_issue(candidate, request):
+    field = REPLAY_REVIEW_FIELDS.get(candidate.get("revised_field"))
+    excerpt = " ".join((candidate.get("source_excerpt") or "").split())
+    source = " ".join(request.get("text", "").split())
+    if field and 0 < len(excerpt) <= 120 and excerpt in source:
+        return f"Поле «{field}». Фрагмент исходника «{excerpt}»."
+    return f"Поле «{field}»." if field else ""
+
 UNCONFIRMED_REVIEW = (
     "Проверь служебный статус Катрин. После нескольких проверок Катрин не получила подтверждённого "
     "ответа на вопрос владельца. Текст в proposed_reply или telegram_text должен честно сообщать именно об этом. "
@@ -142,7 +162,7 @@ class DiaryReviewer:
         if candidate["verdict"] == "accept" and 0 < len(reply) <= 3600:
             return reply, ""
         return "", self.feedback(candidate, on_revision, "action" if decision == "record" else "wording",
-                                 request=request, batch=batch)
+                                 request=request, batch=batch, replay=replay)
 
     def delivery(self, job, actual, receipt, *, image=None):
         request = job["request"]
@@ -189,8 +209,9 @@ class DiaryReviewer:
             instructions = UNCONFIRMED_REVIEW
             payload = {key: value for key, value in payload.items()
                        if key in {"phase", "unconfirmed_answer", "proposed_reply", "telegram_text"}}
-        answer = self.model.plan(instructions, payload, REVIEW_SCHEMA, image) if image else self.model.plan(
-            instructions, payload, REVIEW_SCHEMA
+        schema = REPLAY_REVIEW_SCHEMA if payload.get("replay") else REVIEW_SCHEMA
+        answer = self.model.plan(instructions, payload, schema, image) if image else self.model.plan(
+            instructions, payload, schema
         )
         if (answer.get("verdict") not in {"accept", "revise"} or not isinstance(answer.get("reply"), str)
                 or not isinstance(answer.get("feedback"), str)):
@@ -198,11 +219,13 @@ class DiaryReviewer:
         return answer
 
     @staticmethod
-    def feedback(candidate, on_revision=None, fallback="wording", *, request=None, batch=None):
+    def feedback(candidate, on_revision=None, fallback="wording", *, request=None, batch=None, replay=False):
         if on_revision is not None:
             code = candidate.get("issue", fallback)
             quantity = public_quantity_issue(candidate, request, batch) if code == "quantity" and request else ""
-            on_revision(quantity or PUBLIC_REVIEW_ISSUES.get(code, PUBLIC_REVIEW_ISSUES[fallback]))
+            detail = quantity or PUBLIC_REVIEW_ISSUES.get(code, PUBLIC_REVIEW_ISSUES[fallback])
+            replay_detail = replay_issue(candidate, request) if replay and request else ""
+            on_revision(f"{detail} {replay_detail}" if replay_detail else detail)
         return candidate["feedback"][:1000] or "Сверь все факты с исходным сообщением и уточни черновик."
 
 
