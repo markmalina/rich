@@ -10,7 +10,7 @@ import logging
 import re
 
 from .diary_review import DIARY_REVIEW_ATTEMPTS
-from .ledger import (MOSCOW, PLAN_SCHEMA, action_catalog, single_rub_receipt_total, strict_object,
+from .ledger import (EVENT_FIELDS, MOSCOW, PLAN_SCHEMA, action_catalog, single_rub_receipt_total, strict_object,
                      technical_purchase_events)
 from .providers import ProviderError, RecipientUnavailable, TelegramAccessRevoked, TelegramFloodWait, TelegramPollConflict
 from .receipt_table import RECEIPT_PLAN_SCHEMA, plain_receipt, table_for_receipt
@@ -49,6 +49,15 @@ CONTAINER_UNITS = {
 }
 SINGLE_ITEM_PURCHASE = re.compile(
     rf"^(?:я\s+)?купил[аи]?\s+(?:одну|один|1)\s+({'|'.join(CONTAINER_UNITS)})\s+([^.!?;,\n]+)",
+    re.IGNORECASE,
+)
+EXPLICIT_TEXT_RECEIPT = re.compile(
+    rf"(?:я\s+)?купил[аи]?\s+(?:одну|один|1)\s+(?P<unit>{'|'.join(CONTAINER_UNITS)})\s+"
+    r"«(?P<item>[^«»\n]{1,80})»\s+в\s+«(?P<seller>[^«»\n]{1,80})»\.\s+"
+    r"по\s+(?:кассовому\s+)?чеку\s+от\s+(?P<date>\d{2}\.\d{2}\.\d{4})\s+"
+    r"в\s+(?P<time>\d{1,2}:\d{2})\s+(?:итог(?:о)?|к оплате)\s*[:=—-]?\s*"
+    r"\d{1,12}(?:[.,]\d{1,2})?\s*(?:₽|руб\.?|RUB)\s*[,.;]\s+"
+    r"оплата\s+(?P<payment>безналичными|наличными|картой)\.?",
     re.IGNORECASE,
 )
 
@@ -174,6 +183,25 @@ def preserve_stated_purchase_unit(plan, text, total):
         candidates[0].update(quantity=1, unit=CONTAINER_UNITS[match[1].casefold()])
 
 
+def explicit_text_receipt_plan(text, total):
+    """Prepare a fully specified single receipt without a generative reparse."""
+    match = EXPLICIT_TEXT_RECEIPT.fullmatch(text.strip())
+    if not match or total is None or total <= 0:
+        return None
+    try:
+        stamp = dt.datetime.strptime(f"{match['date']} {match['time']}", "%d.%m.%Y %H:%M")
+    except ValueError:
+        return None
+    unit = CONTAINER_UNITS[match["unit"].casefold()]
+    event = {
+        **dict.fromkeys(EVENT_FIELDS), "kind": "purchase", "date": stamp.date().isoformat(),
+        "time": stamp.strftime("%H:%M"), "quantity": 1, "unit": unit, "resource": match["item"],
+        "party": match["seller"], "amount": float(total), "currency": "RUB",
+        "summary": f"1 {unit} «{match['item']}» в «{match['seller']}», оплата {match['payment'].casefold()}",
+    }
+    return {"decision": "record", "continues": False, "extracted": None, "events": [event], "message": ""}
+
+
 def remove_retracted_exercises(plan, text):
     """A standalone correction followed by a recap cannot create another set."""
     clauses = re.split(r"(?<=[.!?])\s+|\n+", text.strip())
@@ -249,29 +277,34 @@ def preview(bot, message, update_id):
     }
     revision_context = {}
     plain_receipt_total = single_rub_receipt_total(text) if not image else None
+    explicit_receipt = explicit_text_receipt_plan(text, plain_receipt_total) if plain_receipt_total is not None else None
     needs_time_evidence = not image and plain_receipt_total is None
     schema = RECEIPT_PLAN_SCHEMA if image else TEXT_REPLAY_SCHEMA if needs_time_evidence else PLAN_SCHEMA
-    for attempt in range(1, DIARY_REVIEW_ATTEMPTS + 1):
-        if bot.allow_model():
-            return "Этап: разбор исходного сообщения. Планировщик сейчас недоступен."
-        with replay_step("plan"):
-            request = {**payload, **revision_context}
-            plan = bot.model.plan(instructions, request, schema, image)
-            if needs_time_evidence:
-                verify_text_time(plan, text)
-            if not image:
-                remove_retracted_exercises(plan, text)
-                preserve_stated_exercise_period(plan, text)
-            if plain_receipt_total is not None:
-                preserve_stated_purchase_unit(plan, text, plain_receipt_total)
-            if plain_receipt_total is not None and not DURATION_WORD.search(text):
-                for event in plan["events"]:
-                    if event["kind"] == "purchase" and event["duration"] == 1:
-                        event["duration"] = None
-            if plan["decision"] == "query":
-                return "Распознан вопрос к БАЗЕ. Поиск по рабочим записям в учебном режиме отключён."
-            if plan["decision"] not in {"record", "clarify", "ignore"}:
-                return "Этап: разбор исходного сообщения. Решение планировщика не распознано."
+    attempts = 1 if explicit_receipt else DIARY_REVIEW_ATTEMPTS
+    for attempt in range(1, attempts + 1):
+        if explicit_receipt:
+            plan = explicit_receipt
+        else:
+            if bot.allow_model():
+                return "Этап: разбор исходного сообщения. Планировщик сейчас недоступен."
+            with replay_step("plan"):
+                request = {**payload, **revision_context}
+                plan = bot.model.plan(instructions, request, schema, image)
+                if needs_time_evidence:
+                    verify_text_time(plan, text)
+                if not image:
+                    remove_retracted_exercises(plan, text)
+                    preserve_stated_exercise_period(plan, text)
+                if plain_receipt_total is not None:
+                    preserve_stated_purchase_unit(plan, text, plain_receipt_total)
+                if plain_receipt_total is not None and not DURATION_WORD.search(text):
+                    for event in plan["events"]:
+                        if event["kind"] == "purchase" and event["duration"] == 1:
+                            event["duration"] = None
+                if plan["decision"] == "query":
+                    return "Распознан вопрос к БАЗЕ. Поиск по рабочим записям в учебном режиме отключён."
+                if plan["decision"] not in {"record", "clarify", "ignore"}:
+                    return "Этап: разбор исходного сообщения. Решение планировщика не распознано."
         with replay_step("rows"):
             # Preparation constructs rows in memory and does not stage a write.
             batch, draft, _, decision = bot.prepare_plan(
@@ -295,7 +328,8 @@ def preview(bot, message, update_id):
             "previous_draft": {"decision": plan["decision"], "events": plan["events"]},
         }
     else:
-        body = f"Этап: независимая сверка черновика. Разбор не согласован после {attempt} попыток."
+        attempts_text = "первой попытки" if attempt == 1 else f"{attempt} попыток"
+        body = f"Этап: независимая сверка черновика. Разбор не согласован после {attempts_text}."
         if public_issues:
             body += "\nЗамечание к черновику\n«" + public_issues[0] + "»"
         if batch:
