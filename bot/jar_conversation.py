@@ -64,19 +64,18 @@ class JarConversation:
             self.telegram.message(chat, f"Банку {code} пока не нашла в реестре. Проверь код на этикетке.")
             return
         text = message["text"].strip().casefold()
+        card = f"https://product.rich/qr/{code}/"
         if text.startswith("/start"):
             answer = "Привет, я Катрин. Что хочешь узнать про свою банку?"
         elif any(word in text for word in ("состав", "ингредиент", "аллерг")):
-            answer = "Состав и аллергены проверь на этикетке этой банки."
-        elif any(word in text for word in ("где", "кто", "партия", "партии", "серге")):
-            answer = "Эту гранолу приготовили у Сергея в первой промышленной партии."
-        elif any(word in text for word in ("номер", "код", "какая", "ссылк")):
-            answer = f"Карточка твоей банки: https://product.rich/qr/{code}/"
+            answer = f"Состав в процентах указан в карточке твоей банки:\n{card}"
+        elif any(word in text for word in ("номер", "код", "какая", "партия", "партии", "ссылк")):
+            answer = f"Карточка твоей банки:\n{card}"
         else:
-            answer = "Могу подсказать номер банки, рассказать о партии или открыть карточку. Что тебя интересует?"
+            answer = "Могу подсказать состав или открыть карточку твоей банки. Что тебя интересует?"
         self.telegram.api("sendMessage", {
             "chat_id": chat,
-            "text": f"Гранола Малиновская · {code}\nПервая промышленная партия у Сергея\n"
-                    f"Банка №{int(code[4:])}\n\n{answer}",
+            "text": f"Гранола Малиновская · {code}\nПартия №1\n\n{answer}",
+            "link_preview_options": {"is_disabled": True},
             "reply_markup": {"force_reply": True, "input_field_placeholder": "Вопрос о банке"},
         })
