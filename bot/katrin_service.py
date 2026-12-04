@@ -17,6 +17,7 @@ from time import sleep
 from . import katrin_preflight, main as worker
 from .diary_learning import DiaryLearning
 from .diary_review import DiaryAudits, DiaryReviewer
+from .jar_conversation import JarConversation
 from .live_progress import ProgressCard
 from .onboarding import OAUTH_KEYS
 from .pilot_check import BOT_USERNAME, GOOGLE_EMAIL, KATRIN_TOKEN, KATRIN_USERNAMES, verify_telegram
@@ -458,6 +459,7 @@ def run_personal_route(env, mode):
                     bot.personal_health = health
                     if mode == "live":
                         bot.personal_snapshot = PersonalSnapshot(root)
+                        bot.jar_conversation = JarConversation(telegram, session, account["id"])
                     bot.instructions = event_rules + "\n\n" + bot.instructions
                     bot.bind_telegram_sources(account["id"], "bot")
                     destination = [int(profile), target]

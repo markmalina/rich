@@ -54,6 +54,8 @@
     "bot/diary_learning.py": "AGPL-3.0-only",
     "bot/test_diary_learning.py": "AGPL-3.0-only",
     "bot/main.py": "AGPL-3.0-only",
+    "bot/jar_conversation.py": "AGPL-3.0-only",
+    "bot/test_jar_conversation.py": "AGPL-3.0-only",
     "bot/receipt_table.py": "AGPL-3.0-only",
     "bot/rich_rules.py": "AGPL-3.0-only",
     "bot/quiet_forwards.py": "AGPL-3.0-only",
