@@ -260,6 +260,7 @@ class Bot:
         self.personal_health = None
         self.personal_snapshot = None
         self.rx_acceptance = None
+        self.jar_conversation = None
         self.ai_quota = None
         self.rules = None
         self.free_start = False
@@ -431,10 +432,16 @@ class Bot:
                 time.sleep(30)
 
     def accepts_personal_update(self, update, since, test_text=None):
-        return accepts_personal_message(self.owner, update.get("message", {}), since, test_text)
+        message = update.get("message", {})
+        if test_text is None and self.jar_conversation is not None and self.jar_conversation.code(message):
+            sent = message.get("date")
+            return type(sent) is int and sent >= since
+        return accepts_personal_message(self.owner, message, since, test_text)
 
     def feedback_chat(self, update):
         message = update.get("message", {})
+        if self.jar_conversation is not None and self.jar_conversation.code(message):
+            return None
         if diary_replay.command(message):
             return None
         chat = message.get("chat", {})
@@ -457,7 +464,10 @@ class Bot:
         return None
 
     def process_update(self, update):
-        if diary_replay.command(update.get("message", {})):
+        message = update.get("message", {})
+        if self.jar_conversation is not None and (code := self.jar_conversation.code(message)):
+            return self.jar_conversation.handle(message, code)
+        if diary_replay.command(message):
             return diary_replay.respond(self, update)
         if diary_replay.command(update.get("edited_message", {})):
             return
