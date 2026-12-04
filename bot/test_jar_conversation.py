@@ -29,7 +29,7 @@ class JarConversationTest(TestCase):
 
     @patch("bot.jar_conversation.request")
     def test_exact_starts_and_scoped_follow_up_use_jar_context(self, request):
-        for code, number in (("GR110001", 1), ("GR110002", 2)):
+        for code in ("GR110001", "GR110002"):
             request.return_value.json.return_value = {"ok": True, "code": code, "found": True}
             update = self.update(f"/start {code}")
             self.assertTrue(self.worker.accepts_personal_update(update, 999))
@@ -37,13 +37,19 @@ class JarConversationTest(TestCase):
             self.worker.process_update(update)
             self.assertEqual(request.call_args.kwargs["params"], {"lookup": code})
             reply = self.telegram.api.call_args.args[1]
-            self.assertIn(f"Банка №{number}", reply["text"])
+            self.assertIn("Партия №1", reply["text"])
+            self.assertNotRegex(reply["text"], "промышленн|Серге|Банка №")
             self.assertIn(code, reply["text"])
             self.assertTrue(reply["reply_markup"]["force_reply"])
             question = self.update("Какая это банка?", reply={"from": {"id": 99}, "text": reply["text"]})
             self.assertTrue(self.worker.accepts_personal_update(question, 999))
             self.worker.process_update(question)
             self.assertIn(f"https://product.rich/qr/{code}/", self.telegram.api.call_args.args[1]["text"])
+            composition = self.update("Какой состав?", reply={"from": {"id": 99}, "text": reply["text"]})
+            self.worker.process_update(composition)
+            composition_reply = self.telegram.api.call_args.args[1]["text"]
+            self.assertIn("Состав в процентах", composition_reply)
+            self.assertIn(f"https://product.rich/qr/{code}/", composition_reply)
 
     @patch("bot.jar_conversation.request")
     def test_unknown_zero_and_mismatched_registry_result(self, request):
