@@ -127,6 +127,7 @@ class JarConversation:
             return
         text = message["text"].strip().casefold()
         card = f"https://product.rich/qr/{code}/"
+        header = f"Гранола Малиновская · {code}\nПартия №1\n\n"
         if text.startswith("/start"):
             answer = f"Привет, я Катрин. Это банка №{int(code[-4:])}. Что хочешь о ней узнать?"
             if self.db is not None:
@@ -142,7 +143,11 @@ class JarConversation:
         elif text == "отзываю согласие" and self.db is not None:
             answer = self.withdraw_consent(message, code)
         elif (order := ORDER.fullmatch(text)) and self.db is not None:
-            answer = self.save_order(message, code, int(order[1]))
+            reply = message.get("reply_to_message") or {}
+            if reply.get("from", {}).get("id") == self.bot_id and reply.get("text") == header + ORDER_HELP:
+                answer = self.save_order(message, code, int(order[1]))
+            else:
+                answer = ORDER_HELP
         elif self.db is not None and any(word in text for word in ("заказ", "купить", "оплат", "доставк")):
             answer = ORDER_HELP
         elif any(word in text for word in ("кбжу", "калори", "белк", "жир", "сахар", "углев", "вес", "масса", "88")):
@@ -159,7 +164,7 @@ class JarConversation:
             answer = "Могу подсказать состав и пищевую ценность или рассказать об основателе. Что тебя интересует?"
         self.telegram.api("sendMessage", {
             "chat_id": chat,
-            "text": f"Гранола Малиновская · {code}\nПартия №1\n\n{answer}",
+            "text": header + answer,
             "link_preview_options": {"is_disabled": True},
             "reply_markup": {"force_reply": True, "input_field_placeholder": "Вопрос о банке"},
         })

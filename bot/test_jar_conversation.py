@@ -90,13 +90,18 @@ class JarConversationTest(TestCase):
         self.worker.process_update(self.update(f"/start {code}"))
         reply = {"from": {"id": 99}, "text": self.telegram.api.call_args.args[1]["text"]}
         self.assertFalse(self.worker.accepts_personal_update(self.update("Заказать 2"), 999))
-        self.worker.process_update(self.update("Хочу заказать", reply=reply, message_id=5))
-        self.assertIn("Марк получит", self.telegram.api.call_args.args[1]["text"])
-        order = self.update("Заказать 2", reply=reply, message_id=6)
+        self.worker.process_update(self.update("Заказать 2", reply=reply, message_id=5))
+        guidance = self.telegram.api.call_args.args[1]["text"]
+        self.assertIn("Марк получит", guidance)
+        self.assertFalse(self.worker.db.execute("SELECT id FROM granola_requests").fetchall())
+        self.worker.process_update(self.update("Хочу заказать", reply=reply, message_id=6))
+        self.assertEqual(self.telegram.api.call_args.args[1]["text"], guidance)
+        order = self.update("Заказать 2", reply={"from": {"id": 99}, "text": guidance}, message_id=7)
         order["message"]["from"]["username"] = "ExampleCustomer"
         self.worker.process_update(order)
-        self.worker.process_update(order)
         confirmation = self.telegram.api.call_args.args[1]["text"]
+        self.worker.process_update(order)
+        self.assertEqual(self.telegram.api.call_args.args[1]["text"], confirmation)
         self.assertIn("банок: 42", confirmation)
         self.assertIn("8 400 ₽", confirmation)
         self.assertIn("Оплата пока не проводилась", confirmation)
