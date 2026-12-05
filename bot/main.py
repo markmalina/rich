@@ -431,16 +431,17 @@ class Bot:
                 logging.error("Обработка прервана: %s", type(error).__name__)
                 time.sleep(30)
 
-    def accepts_personal_update(self, update, since, test_text=None):
+    def accepts_personal_update(self, update, since, test_text=None, *, connection=None):
         message = update.get("message", {})
-        if test_text is None and self.jar_conversation is not None and self.jar_conversation.code(message):
+        if (test_text is None and self.jar_conversation is not None
+                and self.jar_conversation.code(message, connection=connection)):
             sent = message.get("date")
             return type(sent) is int and sent >= since
         return accepts_personal_message(self.owner, message, since, test_text)
 
-    def feedback_chat(self, update):
+    def feedback_chat(self, update, *, connection=None):
         message = update.get("message", {})
-        if self.jar_conversation is not None and self.jar_conversation.code(message):
+        if self.jar_conversation is not None and self.jar_conversation.code(message, connection=connection):
             return None
         if diary_replay.command(message):
             return None
@@ -455,8 +456,8 @@ class Bot:
             return user
         return None
 
-    def begin_progress(self, update):
-        if self.live_progress is not None and (chat := self.feedback_chat(update)) is not None:
+    def begin_progress(self, update, *, connection=None):
+        if self.live_progress is not None and (chat := self.feedback_chat(update, connection=connection)) is not None:
             message = update["message"]
             self.live_progress.ack(update["update_id"], chat, message.get("message_thread_id"),
                                    source_id=message.get("message_id"))

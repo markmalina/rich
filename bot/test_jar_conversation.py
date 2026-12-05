@@ -1,6 +1,8 @@
 # SPDX-FileCopyrightText: 2026 System Rich contributors
 # SPDX-License-Identifier: AGPL-3.0-only
 
+from contextlib import closing
+import sqlite3
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
@@ -8,6 +10,7 @@ from unittest.mock import Mock, patch
 
 from .jar_conversation import JarConversation
 from .main import Bot
+from .personal_intake import PersonalIntake
 from .providers import ProviderError
 
 
@@ -84,19 +87,28 @@ class JarConversationTest(TestCase):
         self.assertEqual(self.worker.feedback_chat(diary), 10)
 
     @patch("bot.jar_conversation.request")
-    def test_orders_require_the_jar_reply_and_are_saved_once(self, request):
+    def test_family_order_collects_delivery_and_reports_sbp_without_confirming_receipt(self, request):
         code = "GR110001"
+        phone = "+70000000000"
+        self.jar.sbp_phone = phone
         request.return_value.json.return_value = {"ok": True, "code": code, "found": True}
         self.worker.process_update(self.update(f"/start {code}"))
-        reply = {"from": {"id": 99}, "text": self.telegram.api.call_args.args[1]["text"]}
-        self.assertFalse(self.worker.accepts_personal_update(self.update("Заказать 2"), 999))
-        self.worker.process_update(self.update("Заказать 2", reply=reply, message_id=5))
+        self.worker.process_update(self.update("Готов оплатить", message_id=2))
+        self.assertNotIn(phone, self.telegram.api.call_args.args[1]["text"])
+        self.worker.process_update(self.update("Как купить?", message_id=3))
         guidance = self.telegram.api.call_args.args[1]["text"]
-        self.assertIn("Марк получит", guidance)
+        for value in ("21 банке", "200 ₽", "4 200 ₽", "детей", "На сколько человек"):
+            self.assertIn(value, guidance)
+        self.worker.process_update(self.update("На двоих", message_id=4))
+        prompt = self.telegram.api.call_args.args[1]["text"]
+        self.assertIn("Куда доставить?", prompt)
+        self.assertIn("Марк получит", prompt)
+        self.worker.process_update(self.update("Готов оплатить", message_id=5))
+        self.assertEqual(self.telegram.api.call_args.args[1]["text"], prompt)
+        self.worker.process_update(self.update("Москва", message_id=6))
+        self.assertEqual(self.telegram.api.call_args.args[1]["text"], prompt)
         self.assertFalse(self.worker.db.execute("SELECT id FROM granola_requests").fetchall())
-        self.worker.process_update(self.update("Хочу заказать", reply=reply, message_id=6))
-        self.assertEqual(self.telegram.api.call_args.args[1]["text"], guidance)
-        order = self.update("Заказать 2", reply={"from": {"id": 99}, "text": guidance}, message_id=7)
+        order = self.update("Москва, Тестовая улица, 100", message_id=7)
         order["message"]["from"]["username"] = "ExampleCustomer"
         self.worker.process_update(order)
         confirmation = self.telegram.api.call_args.args[1]["text"]
@@ -104,16 +116,64 @@ class JarConversationTest(TestCase):
         self.assertEqual(self.telegram.api.call_args.args[1]["text"], confirmation)
         self.assertIn("банок: 42", confirmation)
         self.assertIn("8 400 ₽", confirmation)
-        self.assertIn("Оплата пока не проводилась", confirmation)
+        self.assertIn("Готовы оплатить?", confirmation)
+        self.assertNotIn(phone, confirmation)
         saved = self.worker.db.execute("SELECT buyer, packs, jar_code FROM granola_requests").fetchall()
         self.assertEqual(saved, [(20, 2, code)])
+        self.worker.process_update(self.update("Да, готов оплатить", message_id=8))
+        instructions = self.telegram.api.call_args.args[1]["text"]
+        for value in (phone, "8 400 ₽", "Марку Малиновскому", "СБП"):
+            self.assertIn(value, instructions)
+        self.assertIsNone(self.worker.db.execute("SELECT payment_reported FROM granola_delivery").fetchone()[0])
+        self.worker.process_update(self.update("Перевёл 8 400 ₽", message_id=9, stamp=1008))
+        self.assertIn("Марк проверит поступление", self.telegram.api.call_args.args[1]["text"])
+        self.assertEqual(self.worker.db.execute("SELECT payment_reported FROM granola_delivery").fetchone(), (1008,))
 
-        self.assertFalse(self.worker.accepts_personal_update(self.update("/granola_orders"), 999))
+        self.worker.process_update(self.update("/granola_orders", message_id=10))
+        self.assertNotIn("ExampleCustomer", self.telegram.api.call_args.args[1]["text"])
         admin = self.update("/granola_orders " + code, user=10)
         self.assertTrue(self.worker.accepts_personal_update(admin, 999))
         self.worker.process_update(admin)
         self.assertIn("@ExampleCustomer", self.telegram.message.call_args.args[1])
         self.assertIn(code, self.telegram.message.call_args.args[1])
+        self.assertIn("Москва, Тестовая улица, 100", self.telegram.message.call_args.args[1])
+        self.assertIn("клиент сообщил о переводе", self.telegram.message.call_args.args[1])
+
+    @patch("bot.jar_conversation.request")
+    def test_qr_context_survives_restart_and_accepts_unthreaded_updates_in_queue(self, request):
+        code = "GR110001"
+        request.return_value.json.return_value = {"ok": True, "code": code, "found": True}
+        start = self.update(f"/start {code}", message_id=1)
+        cart = self.update("Как заказать?", message_id=2)
+        cart["update_id"] = 2
+        unrelated = self.update("Что я ел на завтрак?", message_id=3)
+        unrelated["update_id"] = 3
+        intake = PersonalIntake(self.worker, 999, None, lambda error: False)
+        with closing(sqlite3.connect(self.worker.directory / "bot.sqlite")) as other:
+            other.execute("CREATE TABLE personal_intake (id INTEGER PRIMARY KEY, payload TEXT NOT NULL)")
+            intake._store(other, [start, cart])
+            intake._store(other, [unrelated])
+            self.assertEqual(other.execute("SELECT id FROM personal_intake ORDER BY id").fetchall(), [(1,), (2,), (3,)])
+            self.worker.process_update(start)
+            replacement = JarConversation(self.telegram, Mock(), 99, db=other, owner=10)
+            self.assertEqual(replacement.code(cart["message"]), code)
+            self.worker.process_update(cart)
+            self.assertIn("На сколько человек", self.telegram.api.call_args.args[1]["text"])
+            self.assertIsNone(self.worker.feedback_chat(unrelated))
+            self.worker.process_update(unrelated)
+            self.assertIn("Напишите, на сколько человек", self.telegram.api.call_args.args[1]["text"])
+            self.assertEqual(request.call_count, 1)
+
+    @patch("bot.jar_conversation.request")
+    def test_owner_view_includes_existing_orders_without_delivery(self, request):
+        with self.worker.db:
+            self.worker.db.execute("""
+                INSERT INTO granola_requests (buyer, jar_code, packs, message_id, submitted)
+                VALUES (20, 'GR110001', 1, 5, 1000)
+            """)
+        self.worker.process_update(self.update("/granola_orders", user=10))
+        self.assertIn("GR110001 · Telegram ID 20 · наборов: 1 · 4 200 ₽", self.telegram.message.call_args.args[1])
+        request.assert_not_called()
 
     @patch("bot.jar_conversation.request")
     def test_nutrition_founder_and_configured_subscription(self, request):
@@ -123,6 +183,7 @@ class JarConversationTest(TestCase):
         self.worker.process_update(self.update(f"/start {code}"))
         start = self.telegram.api.call_args.args[1]["text"]
         self.assertIn("https://t.me/ExampleChannel", start)
+        self.assertIn("В благодарность основателю бренда Марку Малиновскому", start)
         reply = {"from": {"id": 99}, "text": start}
         self.worker.process_update(self.update("Сколько сахара?", reply=reply))
         self.assertIn("13,8 г", self.telegram.api.call_args.args[1]["text"])
@@ -141,7 +202,8 @@ class JarConversationTest(TestCase):
         self.worker.process_update(question)
         self.worker.process_update(question)
         command = f"/granola_history {code} 20"
-        self.assertFalse(self.worker.accepts_personal_update(self.update(command, user=20), 999))
+        self.worker.process_update(self.update(command, user=20))
+        self.assertIn("Здесь я отвечаю о вашей банке", self.telegram.api.call_args.args[1]["text"])
         self.worker.process_update(self.update(command, user=10))
         history = self.telegram.message.call_args_list
         self.assertEqual(len(history), 1)
