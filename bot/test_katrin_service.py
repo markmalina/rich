@@ -270,6 +270,27 @@ class KatrinServiceTests(unittest.TestCase):
         verify.assert_called_once()
         run.assert_called_once()
 
+    def test_live_startup_checks_same_workbook_via_google_sheets_after_bridge_timeout(self):
+        bridge = self.enterContext(patch.object(katrin_service, "ScriptSheets")).return_value
+        timeout = ProviderError("Apps Script", "connection", transport="ReadTimeout")
+        bridge.read.side_effect = [[katrin_service.worker.INBOX_HEADERS], [["ID входящего"]], timeout]
+        oauth = self.enterContext(patch.object(katrin_service.katrin_preflight, "oauth_session"))
+        account = self.enterContext(patch.object(katrin_service.katrin_preflight, "account"))
+        native = self.enterContext(patch.object(katrin_service, "Sheets"))
+        native.return_value.read.side_effect = [[], [["tg-7-10"]]]
+        self.enterContext(patch.object(katrin_service, "verify_telegram", return_value={"id": 29}))
+        run = self.enterContext(patch.object(katrin_service.worker.Bot, "run", autospec=True))
+        with TemporaryDirectory() as root:
+            env = {**personal_env(root), **dict.fromkeys(katrin_service.OAUTH_KEYS, "test"),
+                   katrin_service.GOOGLE_EMAIL: "test@example.org"}
+            self.assertEqual(katrin_service.run_personal_route(env, "live"), "stopped")
+        google = oauth.return_value.__enter__.return_value
+        account.assert_called_once_with(google, "test@example.org")
+        native.assert_called_once_with("owner-book", session=google)
+        self.assertEqual([call.args[0] for call in native.return_value.read.call_args_list],
+                         [katrin_service.LOCAL_RULES, "'Входящие'!A2:A"])
+        self.assertIs(run.call_args.args[0].sheets, bridge)
+
     def test_personal_startup_stops_after_second_timeout_or_first_denial(self):
         for errors in ([503, 503], [401], [403], ["operation rejected (access denied)"]):
             with self.subTest(errors=errors), TemporaryDirectory() as root, \
