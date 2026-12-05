@@ -3,7 +3,7 @@
 
 """Stable Railway entry point for the Katrin service."""
 
-from contextlib import closing
+from contextlib import ExitStack, closing
 from datetime import datetime
 import json
 import logging
@@ -21,7 +21,7 @@ from .jar_conversation import JarConversation
 from .live_progress import ProgressCard
 from .onboarding import OAUTH_KEYS
 from .pilot_check import BOT_USERNAME, GOOGLE_EMAIL, KATRIN_TOKEN, KATRIN_USERNAMES, verify_telegram
-from .providers import Model, ProviderError, ScriptSheets, Telegram, TelegramAccessRevoked, TelegramPollConflict
+from .providers import Model, ProviderError, ScriptSheets, Sheets, Telegram, TelegramAccessRevoked, TelegramPollConflict
 from .rich_rules import LOCAL_RULES, read_manifest_range
 
 
@@ -327,9 +327,10 @@ def saved_startup_cards(database, owner, target, since, test_text):
 class StartupWorkbook:
     """Retry only the specific read-only preflight call; never replay the worker."""
 
-    def __init__(self, sheets, notice):
+    def __init__(self, sheets, notice, alternate=None):
         self.sheets = sheets
         self.notice = notice
+        self.alternate = alternate
 
     def read(self, area):
         for attempt in (1, 2):
@@ -339,6 +340,11 @@ class StartupWorkbook:
                 logging.warning("Katrin personal startup: workbook read %s, attempt %s: %s", area, attempt, error)
                 if attempt == 2 or not worker.retryable(error):
                     raise
+                if self.alternate is not None and error.provider == "Apps Script" and error.status != 429:
+                    logging.info("Katrin personal startup: verifying the same workbook via Google Sheets")
+                    self.sheets = self.alternate()
+                    self.alternate = None
+                    return self.sheets.read(area)
                 self.notice("Связь с БАЗОЙ прервалась. Сообщение в очереди, повторю проверку.")
                 sleep(max(20, getattr(error, "retry_after", 0)))
 
@@ -395,7 +401,7 @@ def run_personal_route(env, mode):
             return "held"
         data = root / ("personal-closed" if mode == "closed" else "personal")
         data.mkdir(mode=0o700, exist_ok=True)
-        with requests.Session() as session, requests.Session() as telegram_session:
+        with requests.Session() as session, requests.Session() as telegram_session, ExitStack() as startup_sessions:
             telegram_session.max_redirects = 0
             phase = "startup"
             progress = None
@@ -405,6 +411,14 @@ def run_personal_route(env, mode):
                 for card in cards:
                     if not card.edit_startup_notice(telegram_session, text):
                         break
+
+            def alternate_workbook():
+                google = startup_sessions.enter_context(katrin_preflight.oauth_session(*(env[key] for key in OAUTH_KEYS)))
+                try:
+                    katrin_preflight.account(google, env[GOOGLE_EMAIL])
+                except katrin_preflight.CheckFailed:
+                    raise ProviderError("Google Sheets", "account identity mismatch") from None
+                return Sheets(target, session=google)
 
             try:
                 from .katrin_snapshot import PersonalSnapshot
@@ -425,7 +439,8 @@ def run_personal_route(env, mode):
                     cards = [ProgressCard(progress, *row) for row in pending]
                     notice("Перезапустилась. Сообщение в очереди, проверяю доступ к БАЗЕ.")
                 try:
-                    startup = StartupWorkbook(sheets, notice)
+                    alternate = alternate_workbook if mode == "live" and all(env.get(key) for key in (*OAUTH_KEYS, GOOGLE_EMAIL)) else None
+                    startup = StartupWorkbook(sheets, notice, alternate)
                     worker.verify_ledger_schema(startup)
                     read_manifest_range(startup, LOCAL_RULES)
                     if mode == "live" and not any(
@@ -437,6 +452,8 @@ def run_personal_route(env, mode):
                 except ProviderError:
                     notice("Связь с БАЗОЙ не подтверждена. Сообщение сохранено, обработка приостановлена.")
                     raise
+                finally:
+                    startup_sessions.close()
                 if account is None:
                     account = verify_personal_telegram(telegram)
                 model = Model(session, env["OPENAI_API_KEY"], "gpt-5.4-mini", "gpt-transcribe", "ru")
