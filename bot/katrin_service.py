@@ -467,6 +467,7 @@ def run_personal_route(env, mode):
                             telegram, session, account["id"], db=bot.db, owner=granola_owner,
                             channel_url=env.get("KATRIN_GRANOLA_CHANNEL_URL"),
                             sbp_phone=env.get("KATRIN_GRANOLA_SBP_PHONE"),
+                            verified_codes=env.get("KATRIN_GRANOLA_VERIFIED_CODES", ""),
                         )
                     bot.instructions = event_rules + "\n\n" + bot.instructions
                     bot.bind_telegram_sources(account["id"], "bot")
