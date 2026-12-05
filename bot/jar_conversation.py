@@ -5,12 +5,15 @@
 
 import logging
 import re
+from time import monotonic
 
 from .providers import ProviderError, request
 
 
 REGISTRY_URL = ("https://script.google.com/macros/s/"
                 "AKfycbzk-FXV135o7RUx1KPcQxcoFLHzYNFZAv1BCwiqW_WjBoUjccvAE-sgh8ZBDWH-FB4/exec")
+REGISTRY_CACHE_SECONDS = 15 * 60
+JAR_CODE = re.compile(r"GR11[0-9]{4}")
 START = re.compile(r"/start(?:@KatrinMalinBot)? +(GR11[0-9]{4})")
 JAR_HEADER = re.compile(r"Гранола Малиновская · (GR11[0-9]{4})\n")
 PEOPLE = re.compile(
@@ -58,7 +61,8 @@ JAR_ONLY = "Здесь я отвечаю о вашей банке гранолы
 
 
 class JarConversation:
-    def __init__(self, telegram, session, bot_id, *, db=None, owner=None, channel_url=None, sbp_phone=None):
+    def __init__(self, telegram, session, bot_id, *, db=None, owner=None, channel_url=None, sbp_phone=None,
+                 verified_codes=""):
         self.telegram = telegram
         self.session = session
         self.bot_id = bot_id
@@ -66,6 +70,9 @@ class JarConversation:
         self.owner = owner
         self.channel_url = channel_url if channel_url and CHANNEL.fullmatch(channel_url) else None
         self.sbp_phone = sbp_phone if sbp_phone and SBP_PHONE.fullmatch(sbp_phone) else None
+        self.verified_codes = frozenset(code for code in re.split(r"[,\s]+", verified_codes)
+                                        if JAR_CODE.fullmatch(code) and not code.endswith("0000"))
+        self.registry_cache = {}
         if db is not None:
             db.executescript("""
                 CREATE TABLE IF NOT EXISTS granola_requests (
@@ -169,6 +176,11 @@ class JarConversation:
         return active[0] if active else self.entry_code(message)
 
     def registered(self, code):
+        if code in self.verified_codes:
+            return True
+        if self.registry_cache.get(code, 0) > monotonic():
+            return True
+        self.registry_cache.pop(code, None)
         response = request(self.session, "Product.rich QR", "GET", REGISTRY_URL,
                            params={"lookup": code}, timeout=(3, 5))
         try:
@@ -178,6 +190,8 @@ class JarConversation:
         if (not isinstance(data, dict) or data.get("ok") is not True
                 or data.get("code") != code or type(data.get("found")) is not bool):
             raise ProviderError("Product.rich QR", "invalid registry response")
+        if data["found"]:
+            self.registry_cache[code] = monotonic() + REGISTRY_CACHE_SECONDS
         return data["found"]
 
     def handle(self, message, code):

@@ -73,6 +73,34 @@ class JarConversationTest(TestCase):
         self.assertIn("недоступен", self.telegram.message.call_args.args[1])
         self.telegram.api.assert_not_called()
 
+    @patch("bot.jar_conversation.request", side_effect=ProviderError("Product.rich QR", 503))
+    def test_verified_jar_starts_for_a_new_buyer_without_waiting_for_registry(self, request):
+        self.worker.jar_conversation = JarConversation(
+            self.telegram, Mock(), 99, db=self.worker.db, verified_codes="GR110001, GR110002, GR110000, typo",
+        )
+        for buyer, code in ((20, "GR110001"), (30, "GR110002")):
+            self.worker.process_update(self.update(f"/start {code}", user=buyer))
+            self.assertIn(f"Это банка №{int(code[-4:])}", self.telegram.api.call_args.args[1]["text"])
+        self.worker.process_update(self.update("/start GR110000", user=40))
+        self.assertIn("не нашла", self.telegram.message.call_args.args[1])
+        request.assert_not_called()
+
+    @patch("bot.jar_conversation.monotonic", return_value=100)
+    @patch("bot.jar_conversation.request")
+    def test_registry_only_caches_successful_matches_up_to_expiry(self, request, clock):
+        code = "GR110003"
+        data = {"ok": True, "code": code, "found": False}
+        request.return_value.json.return_value = data
+        self.assertFalse(self.jar.registered(code))
+        data["found"] = True
+        self.assertTrue(self.jar.registered(code))
+        self.assertTrue(self.jar.registered(code))
+        self.assertEqual(request.call_count, 2)
+        clock.return_value += 15 * 60
+        data["found"] = False
+        self.assertFalse(self.jar.registered(code))
+        self.assertEqual(request.call_count, 3)
+
     def test_existing_diary_and_closed_acceptance_remain_separate(self):
         start = self.update("/start GR110001")
         self.assertFalse(self.worker.accepts_personal_update(start, 999, "closed test"))
