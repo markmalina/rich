@@ -459,8 +459,12 @@ def run_personal_route(env, mode):
                     bot.personal_health = health
                     if mode == "live":
                         bot.personal_snapshot = PersonalSnapshot(root)
+                        granola_profile = env.get("KATRIN_GRANOLA_OWNER_ID", "")
+                        granola_owner = int(granola_profile) if re.fullmatch(r"[1-9][0-9]{0,17}", granola_profile) else None
+                        if granola_owner is None:
+                            logging.warning("Katrin personal: granola operator ID is missing or invalid")
                         bot.jar_conversation = JarConversation(
-                            telegram, session, account["id"], db=bot.db, owner=bot.owner,
+                            telegram, session, account["id"], db=bot.db, owner=granola_owner,
                             channel_url=env.get("KATRIN_GRANOLA_CHANNEL_URL"),
                             sbp_phone=env.get("KATRIN_GRANOLA_SBP_PHONE"),
                         )

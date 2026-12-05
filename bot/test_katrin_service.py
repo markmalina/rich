@@ -231,6 +231,27 @@ class KatrinServiceTests(unittest.TestCase):
                 self.assertEqual(verify.call_count, 2)
                 self.assertEqual(verify.call_args.args[1], katrin_service.MAIN_BOT)
 
+    def test_granola_operator_is_configured_separately_from_diary_owner(self):
+        sheets = self.enterContext(patch.object(katrin_service, "ScriptSheets")).return_value
+        sheets.read.return_value = [["tg-7-10"]]
+        self.enterContext(patch.object(katrin_service.worker, "verify_ledger_schema"))
+        self.enterContext(patch.object(katrin_service, "verify_telegram", return_value={"id": 29}))
+        self.enterContext(patch.object(katrin_service, "Model"))
+
+        def verify_roles(bot, **kwargs):
+            self.assertEqual(bot.owner, 7)
+            for command, route in (("/granola_orders GR110002", "owner-orders"),
+                                   ("/granola_history GR110002", "owner-history")):
+                for user, expected in ((7, None), (42, route)):
+                    message = {"chat": {"id": user, "type": "private"}, "from": {"id": user}, "text": command}
+                    self.assertEqual(bot.jar_conversation.code(message), expected)
+
+        with TemporaryDirectory() as root, patch.object(katrin_service.worker.Bot, "run", autospec=True,
+                                                         side_effect=verify_roles) as run:
+            env = {**personal_env(root), "KATRIN_GRANOLA_OWNER_ID": "42"}
+            self.assertEqual(katrin_service.run_personal_route(env, "live"), "stopped")
+            run.assert_called_once()
+
     def test_personal_startup_retries_only_timed_out_read_before_polling(self):
         sheets = self.enterContext(patch.object(katrin_service, "ScriptSheets")).return_value
         timeout = ProviderError("Apps Script", "connection", transport="ReadTimeout")
