@@ -18,11 +18,12 @@ class JarConversationTest(TestCase):
         self.telegram = Mock()
         self.worker = Bot(self.telegram, None, None, Path(work.name), 10)
         self.addCleanup(self.worker.db.close)
-        self.jar = JarConversation(self.telegram, Mock(), 99)
+        self.jar = JarConversation(self.telegram, Mock(), 99, db=self.worker.db, owner=10)
         self.worker.jar_conversation = self.jar
 
-    def update(self, text, *, user=20, chat_type="private", reply=None, stamp=1000):
-        message = {"chat": {"type": chat_type, "id": user}, "from": {"id": user}, "date": stamp, "text": text}
+    def update(self, text, *, user=20, chat_type="private", reply=None, stamp=1000, message_id=1):
+        message = {"chat": {"type": chat_type, "id": user}, "from": {"id": user}, "date": stamp, "text": text,
+                   "message_id": message_id}
         if reply is not None:
             message["reply_to_message"] = reply
         return {"update_id": 1, "message": message}
@@ -38,7 +39,8 @@ class JarConversationTest(TestCase):
             self.assertEqual(request.call_args.kwargs["params"], {"lookup": code})
             reply = self.telegram.api.call_args.args[1]
             self.assertIn("Партия №1", reply["text"])
-            self.assertNotRegex(reply["text"], "промышленн|Серге|Банка №")
+            self.assertNotRegex(reply["text"], "промышленн|Серге")
+            self.assertIn(f"банка №{int(code[-4:])}", reply["text"])
             self.assertIn(code, reply["text"])
             self.assertTrue(reply["reply_markup"]["force_reply"])
             question = self.update("Какая это банка?", reply={"from": {"id": 99}, "text": reply["text"]})
@@ -80,3 +82,67 @@ class JarConversationTest(TestCase):
         diary = self.update("Сегодня была йога", user=10)
         self.assertTrue(self.worker.accepts_personal_update(diary, 999))
         self.assertEqual(self.worker.feedback_chat(diary), 10)
+
+    @patch("bot.jar_conversation.request")
+    def test_orders_require_the_jar_reply_and_are_saved_once(self, request):
+        code = "GR110001"
+        request.return_value.json.return_value = {"ok": True, "code": code, "found": True}
+        self.worker.process_update(self.update(f"/start {code}"))
+        reply = {"from": {"id": 99}, "text": self.telegram.api.call_args.args[1]["text"]}
+        self.assertFalse(self.worker.accepts_personal_update(self.update("Заказать 2"), 999))
+        self.worker.process_update(self.update("Хочу заказать", reply=reply, message_id=5))
+        self.assertIn("Марк получит", self.telegram.api.call_args.args[1]["text"])
+        order = self.update("Заказать 2", reply=reply, message_id=6)
+        order["message"]["from"]["username"] = "ExampleCustomer"
+        self.worker.process_update(order)
+        self.worker.process_update(order)
+        confirmation = self.telegram.api.call_args.args[1]["text"]
+        self.assertIn("банок: 42", confirmation)
+        self.assertIn("8 400 ₽", confirmation)
+        self.assertIn("Оплата пока не проводилась", confirmation)
+        saved = self.worker.db.execute("SELECT buyer, packs, jar_code FROM granola_requests").fetchall()
+        self.assertEqual(saved, [(20, 2, code)])
+
+        self.assertFalse(self.worker.accepts_personal_update(self.update("/granola_orders"), 999))
+        admin = self.update("/granola_orders " + code, user=10)
+        self.assertTrue(self.worker.accepts_personal_update(admin, 999))
+        self.worker.process_update(admin)
+        self.assertIn("@ExampleCustomer", self.telegram.message.call_args.args[1])
+        self.assertIn(code, self.telegram.message.call_args.args[1])
+
+    @patch("bot.jar_conversation.request")
+    def test_nutrition_founder_and_configured_subscription(self, request):
+        code = "GR110002"
+        self.jar.channel_url = "https://t.me/ExampleChannel"
+        request.return_value.json.return_value = {"ok": True, "code": code, "found": True}
+        self.worker.process_update(self.update(f"/start {code}"))
+        start = self.telegram.api.call_args.args[1]["text"]
+        self.assertIn("https://t.me/ExampleChannel", start)
+        reply = {"from": {"id": 99}, "text": start}
+        self.worker.process_update(self.update("Сколько сахара?", reply=reply))
+        self.assertIn("13,8 г", self.telegram.api.call_args.args[1]["text"])
+        self.worker.process_update(self.update("Кто основатель?", reply=reply))
+        self.assertIn("Марк Малиновский", self.telegram.api.call_args.args[1]["text"])
+
+    @patch("bot.jar_conversation.request")
+    def test_explicit_contact_consent_limits_history_to_the_jar_and_owner(self, request):
+        code = "GR110001"
+        request.return_value.json.return_value = {"ok": True, "code": code, "found": True}
+        self.worker.process_update(self.update(f"/start {code}"))
+        reply = {"from": {"id": 99}, "text": self.telegram.api.call_args.args[1]["text"]}
+        self.worker.process_update(self.update("Кто основатель?", reply=reply, stamp=1000, message_id=2))
+        self.worker.process_update(self.update("Разрешаю связь", reply=reply, stamp=1001, message_id=3))
+        question = self.update("Сколько сахара?", reply=reply, stamp=1002, message_id=4)
+        self.worker.process_update(question)
+        self.worker.process_update(question)
+        command = f"/granola_history {code} 20"
+        self.assertFalse(self.worker.accepts_personal_update(self.update(command, user=20), 999))
+        self.worker.process_update(self.update(command, user=10))
+        history = self.telegram.message.call_args_list
+        self.assertEqual(len(history), 1)
+        self.assertIn("Сколько сахара?", history[-1].args[1])
+        self.assertNotIn("основатель", "\n".join(call.args[1] for call in history))
+        revoke = self.update("Отзываю согласие", reply=reply, stamp=1003, message_id=5)
+        self.worker.process_update(revoke)
+        self.assertFalse(self.worker.db.execute("SELECT buyer FROM granola_contacts").fetchall())
+        self.assertFalse(self.worker.db.execute("SELECT buyer FROM granola_conversations").fetchall())

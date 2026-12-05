@@ -459,7 +459,10 @@ def run_personal_route(env, mode):
                     bot.personal_health = health
                     if mode == "live":
                         bot.personal_snapshot = PersonalSnapshot(root)
-                        bot.jar_conversation = JarConversation(telegram, session, account["id"])
+                        bot.jar_conversation = JarConversation(
+                            telegram, session, account["id"], db=bot.db, owner=bot.owner,
+                            channel_url=env.get("KATRIN_GRANOLA_CHANNEL_URL"),
+                        )
                     bot.instructions = event_rules + "\n\n" + bot.instructions
                     bot.bind_telegram_sources(account["id"], "bot")
                     destination = [int(profile), target]
