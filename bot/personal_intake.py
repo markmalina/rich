@@ -88,8 +88,18 @@ class PersonalIntake:
         if isinstance(self.failure, (TelegramAccessRevoked, TelegramPollConflict)):
             raise self.failure
 
-    def accepts(self, update):
-        return self.bot.accepts_personal_update(update, self.since, self.test_text)
+    def admissions(self, db, updates, pending_jars):
+        jar = self.bot.jar_conversation if self.test_text is None else None
+        for update in updates:
+            message = update.get("message", {})
+            buyer = jar.buyer(message) if jar is not None else None
+            sent = message.get("date")
+            pending = buyer in pending_jars and type(sent) is int and sent >= self.since
+            accepted = pending or self.bot.accepts_personal_update(
+                update, self.since, self.test_text, connection=db)
+            if accepted and jar is not None and jar.entry_code(message):
+                pending_jars.add(buyer)
+            yield update, accepted, pending
 
     @staticmethod
     def _sync_worker_offset(db):
@@ -107,9 +117,9 @@ class PersonalIntake:
         db.execute("DELETE FROM personal_intake WHERE id=?", (update_id,))
         self._sync_worker_offset(db)
 
-    def _release(self, update):
+    def _release(self, db, update, pending_jar):
         update_id = update["update_id"]
-        chat = self.bot.begin_progress(update)
+        chat = None if pending_jar else self.bot.begin_progress(update, connection=db)
         waiting_card = None
         if chat is not None:
             message = update["message"]
@@ -162,23 +172,33 @@ class PersonalIntake:
             self.condition.notify_all()
 
     def _restore(self, db):
-        for update_id, payload in db.execute("SELECT id, payload FROM personal_intake ORDER BY id").fetchall():
+        pending = [json.loads(payload) for payload, in db.execute("SELECT payload FROM personal_intake ORDER BY id")]
+        for update, accepted, pending_jar in self.admissions(db, pending, set()):
             if self.stopping.is_set():
                 return
-            update = json.loads(payload)
-            if self.accepts(update):
-                self._release(update)
+            if accepted:
+                self._release(db, update, pending_jar)
             else:
+                update_id = update["update_id"]
                 with db:
                     db.execute("DELETE FROM receipts WHERE id=?", (update_id,))
                     self.complete(db, update_id)
 
     def _store(self, db, updates):
         stamp = dt.datetime.now(MOSCOW).isoformat()
-        accepted = [item for item in updates if self.accepts(item)]
+        # A buyer can reply while their QR start is still in the worker queue. The worker
+        # rechecks admission after processing that start and validating the jar.
+        pending_jars = set()
+        if self.bot.jar_conversation is not None and self.test_text is None:
+            jar = self.bot.jar_conversation
+            for payload, in db.execute("SELECT payload FROM personal_intake"):
+                message = json.loads(payload).get("message", {})
+                if jar.entry_code(message):
+                    pending_jars.add(jar.buyer(message))
+        accepted = [(item, pending) for item, allowed, pending in self.admissions(db, updates, pending_jars) if allowed]
         cursor = max(item["update_id"] for item in updates) + 1
         with db:
-            for item in accepted:
+            for item, _ in accepted:
                 stored = diary_replay.transport_update(item)
                 inserted = db.execute("INSERT OR IGNORE INTO personal_intake VALUES (?, ?)",
                                       (item["update_id"], json.dumps(stored, ensure_ascii=False)))
@@ -188,10 +208,10 @@ class PersonalIntake:
                 db.execute("INSERT OR IGNORE INTO receipts VALUES (?, ?)", (item["update_id"], stamp))
             db.execute("INSERT OR REPLACE INTO state VALUES ('personal_intake_offset', ?)", (str(cursor),))
             self._sync_worker_offset(db)
-        for item in accepted:
+        for item, pending in accepted:
             if self.stopping.is_set():
                 break
-            self._release(item)
+            self._release(db, item, pending)
         return cursor
 
     def _run(self):
